@@ -24,9 +24,14 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
 
   List<Map<String, dynamic>> _profiles = [];
   List<Map<String, dynamic>> _documents = [];
+  List<Map<String, dynamic>> _allergies = [];
+  List<Map<String, dynamic>> _medications = [];
   String? _profileId;
+  int _section = 0;
   bool _isLoading = true;
   bool _isUploading = false;
+  bool _isSavingRecord = false;
+  String? _recordError;
   String? _error;
   int _loadRequestId = 0;
   ProfileSelectionController? _profileSelection;
@@ -57,6 +62,8 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
     setState(() {
       _profileId = selectedProfileId;
       _documents = [];
+      _allergies = [];
+      _medications = [];
     });
     _loadData();
   }
@@ -74,16 +81,22 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
       selection.setProfiles(profiles);
       final currentProfileId = selection.selectedProfileId;
       final selectedProfileId =
-      profiles.any(
+          profiles.any(
             (profile) => profile['id']?.toString() == currentProfileId,
-      )
+          )
           ? currentProfileId
           : (profiles.where(isCurrentUserProfile).firstOrNull ??
-          profiles.firstOrNull)?['id']
-          ?.toString();
+                    profiles.firstOrNull)?['id']
+                ?.toString();
       final documents = await ApiService.fetchMedicalDocuments(
         profileId: selectedProfileId,
       );
+      final allergies = selectedProfileId == null
+          ? <Map<String, dynamic>>[]
+          : await ApiService.fetchAllergies(profileId: selectedProfileId);
+      final medications = selectedProfileId == null
+          ? <Map<String, dynamic>>[]
+          : await ApiService.fetchMedications(profileId: selectedProfileId);
       if (!mounted ||
           requestId != _loadRequestId ||
           selectedProfileId != selection.selectedProfileId) {
@@ -96,6 +109,9 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
         _profiles = profiles;
         _profileId = selectedProfileId;
         _documents = documents;
+        _allergies = allergies;
+        _medications = medications;
+        _recordError = null;
         _isLoading = false;
       });
     } catch (error) {
@@ -138,10 +154,10 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
     }
 
     final metadata =
-    await showDialog<({String title, String type, String description})>(
-      context: context,
-      builder: (context) => const _DocumentMetadataDialog(),
-    );
+        await showDialog<({String title, String type, String description})>(
+          context: context,
+          builder: (context) => const _DocumentMetadataDialog(),
+        );
     if (metadata == null || !mounted) return;
 
     setState(() => _isUploading = true);
@@ -159,7 +175,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
         _documents = [
           uploadedDocument,
           ..._documents.where(
-                (document) => document['id'] != uploadedDocument['id'],
+            (document) => document['id'] != uploadedDocument['id'],
           ),
         ];
       });
@@ -183,7 +199,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
       if (!mounted) return;
       final fileName =
           document['file_name']?.toString() ??
-              '${document['title'] ?? 'medical-document'}.pdf';
+          '${document['title'] ?? 'medical-document'}.pdf';
       final extension = fileName.split('.').last.toLowerCase();
       final mimeType = switch (extension) {
         'jpg' || 'jpeg' => 'image/jpeg',
@@ -271,13 +287,13 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
                       headers: {'Authorization': 'Bearer $token'},
                       fit: BoxFit.contain,
                       loadingBuilder: (context, child, progress) =>
-                      progress == null
+                          progress == null
                           ? child
                           : const Center(
-                        child: CircularProgressIndicator(
-                          color: AppColors.surface,
-                        ),
-                      ),
+                              child: CircularProgressIndicator(
+                                color: AppColors.surface,
+                              ),
+                            ),
                       errorBuilder: (context, error, stackTrace) => Padding(
                         padding: const EdgeInsets.all(AppSpacing.x6),
                         child: Column(
@@ -294,10 +310,10 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
                               textAlign: TextAlign.center,
                               style: Theme.of(context).textTheme.bodyMedium
                                   ?.copyWith(
-                                color: AppColors.surface.withValues(
-                                  alpha: .75,
-                                ),
-                              ),
+                                    color: AppColors.surface.withValues(
+                                      alpha: .75,
+                                    ),
+                                  ),
                             ),
                           ],
                         ),
@@ -354,6 +370,223 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Map<String, dynamic>? get _selectedProfile => _profiles
+      .where((profile) => profile['id']?.toString() == _profileId)
+      .firstOrNull;
+
+  // Medical record mutation endpoints require edit permission. Shared
+  // VIEW_AND_LOG grants measurement creation only, not medical-record edits.
+  bool get _canEditRecords => _selectedProfile?['viewer_role'] == 'OWNER';
+
+  Future<void> _editRecord({
+    required bool allergy,
+    Map<String, dynamic>? existing,
+  }) async {
+    final profileId = _profileId;
+    if (!_canEditRecords || profileId == null || _isSavingRecord) return;
+    final draft = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (_) =>
+          _MedicalRecordFormDialog(allergy: allergy, initial: existing),
+    );
+    if (draft == null || !mounted) return;
+    setState(() {
+      _isSavingRecord = true;
+      _recordError = null;
+    });
+    try {
+      final id = existing?['id']?.toString();
+      if (allergy) {
+        if (id == null) {
+          await ApiService.createAllergy(draft, profileId: profileId);
+        } else {
+          await ApiService.updateAllergy(id, draft, profileId: profileId);
+        }
+        final records = await ApiService.fetchAllergies(profileId: profileId);
+        if (!mounted || profileId != _profileId) return;
+        _allergies = records;
+      } else {
+        if (id == null) {
+          await ApiService.createMedication(draft, profileId: profileId);
+        } else {
+          await ApiService.updateMedication(id, draft, profileId: profileId);
+        }
+        final records = await ApiService.fetchMedications(profileId: profileId);
+        if (!mounted || profileId != _profileId) return;
+        _medications = records;
+      }
+      if (!mounted || profileId != _profileId) return;
+      setState(() {});
+      _showMessage(allergy ? 'Đã lưu thông tin dị ứng.' : 'Đã lưu thuốc.');
+    } catch (error) {
+      if (!mounted || profileId != _profileId) return;
+      setState(
+        () => _recordError = ErrorMapper.toUserMessage(error.toString()),
+      );
+    } finally {
+      if (mounted) setState(() => _isSavingRecord = false);
+    }
+  }
+
+  Future<void> _deleteRecord({
+    required bool allergy,
+    required Map<String, dynamic> record,
+  }) async {
+    final profileId = _profileId;
+    final id = record['id']?.toString();
+    if (!_canEditRecords || profileId == null || id == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(allergy ? 'Xóa dị ứng?' : 'Xóa thuốc?'),
+        content: const Text('Bản ghi này sẽ bị xóa khỏi hồ sơ.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Xóa'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() {
+      _isSavingRecord = true;
+      _recordError = null;
+    });
+    try {
+      if (allergy) {
+        await ApiService.deleteAllergy(id);
+        final records = await ApiService.fetchAllergies(profileId: profileId);
+        if (!mounted || profileId != _profileId) return;
+        _allergies = records;
+      } else {
+        await ApiService.deleteMedication(id);
+        final records = await ApiService.fetchMedications(profileId: profileId);
+        if (!mounted || profileId != _profileId) return;
+        _medications = records;
+      }
+      if (!mounted || profileId != _profileId) return;
+      setState(() {});
+      _showMessage(allergy ? 'Đã xóa dị ứng.' : 'Đã xóa thuốc.');
+    } catch (error) {
+      if (mounted && profileId == _profileId) {
+        setState(
+          () => _recordError = ErrorMapper.toUserMessage(error.toString()),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSavingRecord = false);
+    }
+  }
+
+  Widget _recordsSection({required bool allergy}) {
+    final records = allergy ? _allergies : _medications;
+    final heading = allergy ? 'Dị ứng' : 'Thuốc';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(child: SectionHeader(title: heading)),
+            if (_canEditRecords)
+              FilledButton.icon(
+                onPressed: _isSavingRecord
+                    ? null
+                    : () => _editRecord(allergy: allergy),
+                icon: const Icon(Icons.add),
+                label: Text(allergy ? 'Thêm dị ứng' : 'Thêm thuốc'),
+              ),
+          ],
+        ),
+        if (!_canEditRecords)
+          const Padding(
+            padding: EdgeInsets.only(top: AppSpacing.x1),
+            child: Text('Hồ sơ này chỉ cho phép xem thông tin y tế.'),
+          ),
+        if (_isSavingRecord) const LinearProgressIndicator(),
+        if (_recordError != null)
+          ErrorState(message: _recordError!, onRetry: _loadData)
+        else if (records.isEmpty)
+          EmptyState(
+            icon: allergy
+                ? Icons.warning_amber_outlined
+                : Icons.medication_outlined,
+            title: allergy ? 'Chưa có thông tin dị ứng' : 'Chưa có thuốc',
+            message: allergy
+                ? 'Thông tin dị ứng của hồ sơ này sẽ hiển thị tại đây.'
+                : 'Danh sách thuốc của hồ sơ này sẽ hiển thị tại đây.',
+            action: _canEditRecords
+                ? PrimaryButton(
+                    label: allergy ? 'Thêm dị ứng' : 'Thêm thuốc',
+                    icon: Icons.add,
+                    onPressed: _isSavingRecord
+                        ? null
+                        : () => _editRecord(allergy: allergy),
+                  )
+                : null,
+          )
+        else
+          for (final record in records)
+            AppCard(
+              margin: const EdgeInsets.only(top: AppSpacing.x2),
+              child: ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  allergy
+                      ? record['allergen']?.toString() ?? ''
+                      : record['name']?.toString() ?? '',
+                ),
+                subtitle: Text(
+                  allergy
+                      ? 'Mức độ: ${record['severity']?.toString().isNotEmpty == true ? record['severity'] : 'Chưa ghi'}'
+                            '${record['reaction']?.toString().isNotEmpty == true ? '\nPhản ứng: ${record['reaction']}' : ''}'
+                            '${record['is_active'] == false ? '\nKhông còn hoạt động' : ''}'
+                      : '${record['dosage']?.toString().isNotEmpty == true ? 'Liều: ${record['dosage']} · ' : ''}'
+                            '${record['frequency']?.toString().isNotEmpty == true ? 'Tần suất: ${record['frequency']} · ' : ''}'
+                            'Trạng thái: ${record['status'] ?? 'ACTIVE'}'
+                            '${record['start_date'] == null ? '' : '\nBắt đầu: ${record['start_date']}'}'
+                            '${record['end_date'] == null ? '' : ' · Kết thúc: ${record['end_date']}'}',
+                ),
+                isThreeLine: true,
+                trailing: _canEditRecords
+                    ? Wrap(
+                        children: [
+                          IconButton(
+                            tooltip: 'Sửa',
+                            onPressed: _isSavingRecord
+                                ? null
+                                : () => _editRecord(
+                                    allergy: allergy,
+                                    existing: record,
+                                  ),
+                            icon: const Icon(Icons.edit_outlined),
+                          ),
+                          IconButton(
+                            tooltip: 'Xóa',
+                            onPressed: _isSavingRecord
+                                ? null
+                                : () => _deleteRecord(
+                                    allergy: allergy,
+                                    record: record,
+                                  ),
+                            icon: const Icon(
+                              Icons.delete_outline,
+                              color: AppColors.danger,
+                            ),
+                          ),
+                        ],
+                      )
+                    : null,
+              ),
+            ),
+      ],
+    );
+  }
+
   String _documentType(String? type) => switch (type) {
     'PRESCRIPTION' => 'Đơn thuốc',
     'LAB_RESULT' => 'Kết quả xét nghiệm',
@@ -378,12 +611,14 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
         ),
         actions: [
           TextButton.icon(
-            onPressed: _isUploading ? null : _uploadDocument,
+            onPressed: !_canEditRecords || _isUploading
+                ? null
+                : _uploadDocument,
             icon: _isUploading
                 ? const SizedBox.square(
-              dimension: 18,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            )
+                    dimension: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
                 : const Icon(Icons.add_photo_alternate_outlined),
             label: const Text('Thêm tài liệu'),
           ),
@@ -398,105 +633,136 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
             child: _isLoading
                 ? const Center(child: CircularProgressIndicator())
                 : ListView(
-              padding: const EdgeInsets.fromLTRB(
-                AppSpacing.x4,
-                AppSpacing.x3,
-                AppSpacing.x4,
-                AppSpacing.x6,
-              ),
-              children: [
-                const ProfileContextBanner(),
-                if (selectableProfiles.isNotEmpty)
-                  DropdownButtonFormField<String>(
-                    initialValue: _profileId,
-                    isExpanded: true,
-                    // Menu options have a title and subtitle; let them
-                    // size to content. The closed field uses one line.
-                    itemHeight: null,
-                    decoration: const InputDecoration(
-                      labelText: 'Hồ sơ thành viên',
-                      prefixIcon: Icon(Icons.person_outline),
+                    padding: const EdgeInsets.fromLTRB(
+                      AppSpacing.x4,
+                      AppSpacing.x3,
+                      AppSpacing.x4,
+                      AppSpacing.x6,
                     ),
-                    selectedItemBuilder: (context) => selectableProfiles
-                        .map(
-                          (profile) => Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          _profileOptionLabel(profile),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    )
-                        .toList(growable: false),
-                    items: [
-                      for (final profile in selectableProfiles)
-                        DropdownMenuItem(
-                          value: profile['id'].toString(),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                _profileOptionLabel(profile),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              Text(
-                                profileDemographicSubtitle(profile),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: Theme.of(
-                                  context,
-                                ).textTheme.bodySmall,
-                              ),
-                            ],
+                    children: [
+                      const ProfileContextBanner(),
+                      if (selectableProfiles.isNotEmpty)
+                        DropdownButtonFormField<String>(
+                          initialValue: _profileId,
+                          isExpanded: true,
+                          // Menu options have a title and subtitle; let them
+                          // size to content. The closed field uses one line.
+                          itemHeight: null,
+                          decoration: const InputDecoration(
+                            labelText: 'Hồ sơ thành viên',
+                            prefixIcon: Icon(Icons.person_outline),
                           ),
+                          selectedItemBuilder: (context) => selectableProfiles
+                              .map(
+                                (profile) => Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: Text(
+                                    _profileOptionLabel(profile),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              )
+                              .toList(growable: false),
+                          items: [
+                            for (final profile in selectableProfiles)
+                              DropdownMenuItem(
+                                value: profile['id'].toString(),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      _profileOptionLabel(profile),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    Text(
+                                      profileDemographicSubtitle(profile),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(
+                                        context,
+                                      ).textTheme.bodySmall,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                          onChanged: _selectProfile,
                         ),
-                    ],
-                    onChanged: _selectProfile,
-                  ),
-                const SizedBox(height: AppSpacing.x4),
-                const SectionHeader(title: 'Tài liệu y tế'),
-                const SizedBox(height: AppSpacing.x2),
-                if (_error != null)
-                  ErrorState(message: _error!, onRetry: _loadData)
-                else if (_documents.isEmpty)
-                  EmptyState(
-                    icon: Icons.folder_open_outlined,
-                    title: 'Chưa có tài liệu y tế',
-                    message:
-                    'Tải lên đơn thuốc, xét nghiệm hoặc hồ sơ y tế cho thành viên này.',
-                    action: PrimaryButton(
-                      label: 'Thêm tài liệu',
-                      icon: Icons.add,
-                      isLoading: _isUploading,
-                      onPressed: _uploadDocument,
-                    ),
-                  )
-                else
-                  for (final document in _documents) ...[
-                    const SizedBox(height: AppSpacing.x2),
-                    _DocumentCard(
-                      title:
-                      document['title']?.toString() ??
-                          'Tài liệu y tế',
-                      type: _documentType(
-                        document['document_type']?.toString(),
+                      SegmentedButton<int>(
+                        segments: const [
+                          ButtonSegment(
+                            value: 0,
+                            label: Text('T?i li?u'),
+                            icon: Icon(Icons.folder_outlined),
+                          ),
+                          ButtonSegment(
+                            value: 1,
+                            label: Text('D? ?ng'),
+                            icon: Icon(Icons.warning_amber_outlined),
+                          ),
+                          ButtonSegment(
+                            value: 2,
+                            label: Text('Thu?c'),
+                            icon: Icon(Icons.medication_outlined),
+                          ),
+                        ],
+                        selected: {_section},
+                        onSelectionChanged: (selection) =>
+                            setState(() => _section = selection.first),
                       ),
-                      description:
-                      document['description']?.toString() ?? '',
-                      uploadedAt:
-                      document['uploaded_at']?.toString() ?? '',
-                      onPreview: _isImageDocument(document)
-                          ? () => _previewDocument(document)
-                          : null,
-                      onDownload: () => _downloadDocument(document),
-                      onDelete: () => _deleteDocument(document),
-                    ),
-                  ],
-              ],
-            ),
+                      const SizedBox(height: AppSpacing.x3),
+                      if (_section == 1) _recordsSection(allergy: true),
+                      if (_section == 2) _recordsSection(allergy: false),
+                      if (_section == 0) ...[
+                        const SizedBox(height: AppSpacing.x4),
+                        const SectionHeader(title: 'Tài liệu y tế'),
+                        const SizedBox(height: AppSpacing.x2),
+                        if (_error != null)
+                          ErrorState(message: _error!, onRetry: _loadData)
+                        else if (_documents.isEmpty)
+                          EmptyState(
+                            icon: Icons.folder_open_outlined,
+                            title: 'Chưa có tài liệu y tế',
+                            message:
+                                'Tải lên đơn thuốc, xét nghiệm hoặc hồ sơ y tế cho thành viên này.',
+                            action: PrimaryButton(
+                              label: 'Thêm tài liệu',
+                              icon: Icons.add,
+                              isLoading: _isUploading,
+                              onPressed: _canEditRecords && !_isUploading
+                                  ? _uploadDocument
+                                  : null,
+                            ),
+                          )
+                        else
+                          for (final document in _documents) ...[
+                            const SizedBox(height: AppSpacing.x2),
+                            _DocumentCard(
+                              title:
+                                  document['title']?.toString() ??
+                                  'Tài liệu y tế',
+                              type: _documentType(
+                                document['document_type']?.toString(),
+                              ),
+                              description:
+                                  document['description']?.toString() ?? '',
+                              uploadedAt:
+                                  document['uploaded_at']?.toString() ?? '',
+                              onPreview: _isImageDocument(document)
+                                  ? () => _previewDocument(document)
+                                  : null,
+                              onDownload: () => _downloadDocument(document),
+                              onDelete: _canEditRecords
+                                  ? () => _deleteDocument(document)
+                                  : null,
+                            ),
+                          ],
+                      ],
+                    ],
+                  ),
           ),
         ),
       ),
@@ -508,6 +774,250 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
     final role = profileRoleLabel(profile);
     return role == null ? name : '$name [$role]';
   }
+}
+
+class _MedicalRecordFormDialog extends StatefulWidget {
+  const _MedicalRecordFormDialog({required this.allergy, this.initial});
+
+  final bool allergy;
+  final Map<String, dynamic>? initial;
+
+  @override
+  State<_MedicalRecordFormDialog> createState() =>
+      _MedicalRecordFormDialogState();
+}
+
+class _MedicalRecordFormDialogState extends State<_MedicalRecordFormDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _name;
+  late final TextEditingController _reaction;
+  late final TextEditingController _notes;
+  late final TextEditingController _dosage;
+  late final TextEditingController _frequency;
+  late final TextEditingController _startDate;
+  late final TextEditingController _endDate;
+  late final TextEditingController _instructions;
+  late String _severity;
+  late String _status;
+  late bool _active;
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = widget.initial ?? const <String, dynamic>{};
+    _name = TextEditingController(
+      text: (initial[widget.allergy ? 'allergen' : 'name'] ?? '').toString(),
+    );
+    _reaction = TextEditingController(
+      text: (initial['reaction'] ?? '').toString(),
+    );
+    _notes = TextEditingController(text: (initial['notes'] ?? '').toString());
+    _dosage = TextEditingController(text: (initial['dosage'] ?? '').toString());
+    _frequency = TextEditingController(
+      text: (initial['frequency'] ?? '').toString(),
+    );
+    _startDate = TextEditingController(
+      text: (initial['start_date'] ?? '').toString(),
+    );
+    _endDate = TextEditingController(
+      text: (initial['end_date'] ?? '').toString(),
+    );
+    _instructions = TextEditingController(
+      text: (initial['instructions'] ?? '').toString(),
+    );
+    _severity =
+        const {'MILD', 'MODERATE', 'SEVERE'}.contains(initial['severity'])
+        ? initial['severity'].toString()
+        : 'MILD';
+    _status =
+        const {
+          'ACTIVE',
+          'COMPLETED',
+          'DISCONTINUED',
+        }.contains(initial['status'])
+        ? initial['status'].toString()
+        : 'ACTIVE';
+    _active = initial['is_active'] != false;
+  }
+
+  @override
+  void dispose() {
+    for (final controller in [
+      _name,
+      _reaction,
+      _notes,
+      _dosage,
+      _frequency,
+      _startDate,
+      _endDate,
+      _instructions,
+    ]) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  String? _validateDate(String? value) {
+    final text = value?.trim() ?? '';
+    if (text.isEmpty) return null;
+    final parsed = DateTime.tryParse(text);
+    if (parsed == null || parsed.toIso8601String().substring(0, 10) != text) {
+      return 'Nhập ngày hợp lệ theo dạng YYYY-MM-DD.';
+    }
+    return null;
+  }
+
+  void _submit() {
+    if (!_formKey.currentState!.validate()) return;
+    if (!widget.allergy) {
+      final start = DateTime.tryParse(_startDate.text.trim());
+      final end = DateTime.tryParse(_endDate.text.trim());
+      if (start != null && end != null && end.isBefore(start)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Ngày kết thúc không được trước ngày bắt đầu.'),
+          ),
+        );
+        return;
+      }
+    }
+    final result = widget.allergy
+        ? <String, dynamic>{
+            'allergen': _name.text.trim(),
+            'reaction': _reaction.text.trim(),
+            'severity': _severity,
+            'notes': _notes.text.trim(),
+            'is_active': _active,
+          }
+        : <String, dynamic>{
+            'visit': null,
+            'name': _name.text.trim(),
+            'dosage': _dosage.text.trim(),
+            'frequency': _frequency.text.trim(),
+            'start_date': _startDate.text.trim().isEmpty
+                ? null
+                : _startDate.text.trim(),
+            'end_date': _endDate.text.trim().isEmpty
+                ? null
+                : _endDate.text.trim(),
+            'instructions': _instructions.text.trim(),
+            'status': _status,
+          };
+    Navigator.pop(context, result);
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(
+      widget.allergy
+          ? (widget.initial == null ? 'Thêm dị ứng' : 'Sửa dị ứng')
+          : (widget.initial == null ? 'Thêm thuốc' : 'Sửa thuốc'),
+    ),
+    content: Form(
+      key: _formKey,
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextFormField(
+              controller: _name,
+              decoration: InputDecoration(
+                labelText: widget.allergy ? 'Tác nhân dị ứng' : 'Tên thuốc',
+              ),
+              validator: (value) => value == null || value.trim().isEmpty
+                  ? 'Trường này không được để trống.'
+                  : null,
+            ),
+            if (widget.allergy) ...[
+              TextFormField(
+                controller: _reaction,
+                decoration: const InputDecoration(labelText: 'Phản ứng'),
+              ),
+              DropdownButtonFormField<String>(
+                initialValue: _severity,
+                decoration: const InputDecoration(labelText: 'Mức độ'),
+                items: const [
+                  DropdownMenuItem(value: 'MILD', child: Text('Nhẹ')),
+                  DropdownMenuItem(
+                    value: 'MODERATE',
+                    child: Text('Trung bình'),
+                  ),
+                  DropdownMenuItem(value: 'SEVERE', child: Text('Nặng')),
+                ],
+                onChanged: (value) {
+                  if (value != null) setState(() => _severity = value);
+                },
+              ),
+              TextFormField(
+                controller: _notes,
+                decoration: const InputDecoration(labelText: 'Ghi chú'),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Đang còn dị ứng'),
+                value: _active,
+                onChanged: (value) => setState(() => _active = value),
+              ),
+            ] else ...[
+              TextFormField(
+                controller: _dosage,
+                decoration: const InputDecoration(labelText: 'Liều dùng'),
+              ),
+              TextFormField(
+                controller: _frequency,
+                decoration: const InputDecoration(labelText: 'Tần suất'),
+              ),
+              TextFormField(
+                controller: _startDate,
+                decoration: const InputDecoration(
+                  labelText: 'Ngày bắt đầu (YYYY-MM-DD)',
+                ),
+                validator: _validateDate,
+              ),
+              TextFormField(
+                controller: _endDate,
+                decoration: const InputDecoration(
+                  labelText: 'Ngày kết thúc (có thể trống)',
+                ),
+                validator: _validateDate,
+              ),
+              TextFormField(
+                controller: _instructions,
+                decoration: const InputDecoration(
+                  labelText: 'Hướng dẫn sử dụng',
+                ),
+              ),
+              DropdownButtonFormField<String>(
+                initialValue: _status,
+                decoration: const InputDecoration(labelText: 'Trạng thái'),
+                items: const [
+                  DropdownMenuItem(value: 'ACTIVE', child: Text('Đang dùng')),
+                  DropdownMenuItem(
+                    value: 'COMPLETED',
+                    child: Text('Đã hoàn tất'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'DISCONTINUED',
+                    child: Text('Đã ngừng'),
+                  ),
+                ],
+                onChanged: (value) {
+                  if (value != null) setState(() => _status = value);
+                },
+              ),
+            ],
+          ],
+        ),
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Hủy'),
+      ),
+      FilledButton(onPressed: _submit, child: const Text('Lưu')),
+    ],
+  );
 }
 
 class _DocumentMetadataDialog extends StatefulWidget {
@@ -591,9 +1101,9 @@ class _DocumentMetadataDialogState extends State<_DocumentMetadataDialog> {
         onPressed: () {
           if (!_formKey.currentState!.validate()) return;
           Navigator.pop(context, (
-          title: _titleController.text.trim(),
-          type: _type,
-          description: _descriptionController.text.trim(),
+            title: _titleController.text.trim(),
+            type: _type,
+            description: _descriptionController.text.trim(),
           ));
         },
         child: const Text('Tiếp tục tải lên'),
@@ -619,7 +1129,7 @@ class _DocumentCard extends StatelessWidget {
   final String uploadedAt;
   final VoidCallback? onPreview;
   final VoidCallback onDownload;
-  final VoidCallback onDelete;
+  final VoidCallback? onDelete;
 
   @override
   Widget build(BuildContext context) => AppCard(

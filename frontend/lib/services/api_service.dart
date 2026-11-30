@@ -1049,6 +1049,187 @@ class ApiService {
         response.statusCode,
         _responseMessage(response.body, 'Không thể tải tài liệu xuống.'),
       );
+  static Future<List<Map<String, dynamic>>> _fetchProfileMedicalRecords(
+    String recordType, {
+    required String profileId,
+  }) async {
+    final headers = await _authHeaders();
+    final records = <Map<String, dynamic>>[];
+    final visitedPages = <Uri>{};
+    var nextPage = Uri.parse(
+      '$baseUrl/medical-records/$recordType/',
+    ).replace(queryParameters: {'profile_id': profileId});
+    while (true) {
+      if (!visitedPages.add(nextPage)) {
+        throw const FormatException('Medical record pagination cycle.');
+      }
+      final response = await _httpClient.request(
+        'GET',
+        nextPage,
+        headers: headers,
+      );
+      if (response.statusCode != 200) {
+        throw ApiException(
+          response.statusCode,
+          'Kh\u00f4ng th??? t???i d??? li???u h??? s??.',
+        );
+      }
+      final payload = jsonDecode(utf8.decode(response.bodyBytes));
+      if (payload is List) {
+        records.addAll(payload.whereType<Map<String, dynamic>>());
+        break;
+      }
+      if (payload is! Map<String, dynamic> || payload['results'] is! List) {
+        throw const FormatException(
+          'Medical record response must contain a list.',
+        );
+      }
+      records.addAll(
+        (payload['results'] as List).whereType<Map<String, dynamic>>(),
+      );
+      final next = payload['next'];
+      if (next == null || next == '') break;
+      if (next is! String) {
+        throw const FormatException('Medical record next page must be a URL.');
+      }
+      final resolvedNext = nextPage.resolve(next);
+      final apiUri = Uri.parse(baseUrl);
+      final apiPath = apiUri.path.replaceFirst(RegExp(r'/$'), '');
+      if (resolvedNext.scheme != apiUri.scheme ||
+          resolvedNext.host != apiUri.host ||
+          resolvedNext.port != apiUri.port ||
+          !resolvedNext.path.startsWith('$apiPath/')) {
+        throw const FormatException(
+          'Medical record pagination URL is outside the API origin.',
+        );
+      }
+      nextPage = resolvedNext;
+    }
+    return records;
+  }
+
+  static Future<Map<String, dynamic>> _createProfileMedicalRecord(
+    String recordType,
+    Map<String, dynamic> record, {
+    required String profileId,
+  }) async {
+    final response = await _httpClient.request(
+      'POST',
+      Uri.parse('$baseUrl/medical-records/$recordType/'),
+      headers: {'Content-Type': 'application/json', ...await _authHeaders()},
+      body: jsonEncode({...record, 'profile_id': profileId}),
+    );
+    if (response.statusCode != 201) {
+      throw ApiException(
+        response.statusCode,
+        _responseMessage(
+          response.body,
+          'KhÔng thá»ƒ táº¡o báº£n ghi há»“ sÆ¡.',
+        ),
+      );
+    }
+    final payload = jsonDecode(utf8.decode(response.bodyBytes));
+    if (payload is! Map<String, dynamic>) {
+      throw const FormatException('Medical record response must be an object.');
+    }
+    return payload;
+  }
+
+  static Future<Map<String, dynamic>> _updateProfileMedicalRecord(
+    String recordType,
+    String recordId,
+    Map<String, dynamic> record, {
+    required String profileId,
+  }) async {
+    final response = await _httpClient.request(
+      'PATCH',
+      Uri.parse('$baseUrl/medical-records/$recordType/$recordId/'),
+      headers: {'Content-Type': 'application/json', ...await _authHeaders()},
+      body: jsonEncode({...record, 'profile_id': profileId}),
+    );
+    if (response.statusCode != 200) {
+      throw ApiException(
+        response.statusCode,
+        _responseMessage(
+          response.body,
+          'KhÔng thá»ƒ cáº­p nháº­t báº£n ghi há»“ sÆ¡.',
+        ),
+      );
+    }
+    final payload = jsonDecode(utf8.decode(response.bodyBytes));
+    if (payload is! Map<String, dynamic>) {
+      throw const FormatException('Medical record response must be an object.');
+    }
+    return payload;
+  }
+
+  static Future<void> _deleteProfileMedicalRecord(
+    String recordType,
+    String recordId,
+  ) async {
+    final response = await _httpClient.request(
+      'DELETE',
+      Uri.parse('$baseUrl/medical-records/$recordType/$recordId/'),
+      headers: await _authHeaders(),
+    );
+    if (response.statusCode != 204) {
+      throw ApiException(
+        response.statusCode,
+        _responseMessage(response.body, 'KhÔng thá»ƒ xÓa báº£n ghi há»“ sÆ¡.'),
+      );
+    }
+  }
+
+  static Future<List<Map<String, dynamic>>> fetchAllergies({
+    required String profileId,
+  }) => _fetchProfileMedicalRecords('allergies', profileId: profileId);
+
+  static Future<Map<String, dynamic>> createAllergy(
+    Map<String, dynamic> allergy, {
+    required String profileId,
+  }) => _createProfileMedicalRecord('allergies', allergy, profileId: profileId);
+
+  static Future<Map<String, dynamic>> updateAllergy(
+    String allergyId,
+    Map<String, dynamic> allergy, {
+    required String profileId,
+  }) => _updateProfileMedicalRecord(
+    'allergies',
+    allergyId,
+    allergy,
+    profileId: profileId,
+  );
+
+  static Future<void> deleteAllergy(String allergyId) =>
+      _deleteProfileMedicalRecord('allergies', allergyId);
+
+  static Future<List<Map<String, dynamic>>> fetchMedications({
+    required String profileId,
+  }) => _fetchProfileMedicalRecords('medications', profileId: profileId);
+
+  static Future<Map<String, dynamic>> createMedication(
+    Map<String, dynamic> medication, {
+    required String profileId,
+  }) => _createProfileMedicalRecord(
+    'medications',
+    medication,
+    profileId: profileId,
+  );
+
+  static Future<Map<String, dynamic>> updateMedication(
+    String medicationId,
+    Map<String, dynamic> medication, {
+    required String profileId,
+  }) => _updateProfileMedicalRecord(
+    'medications',
+    medicationId,
+    medication,
+    profileId: profileId,
+  );
+
+  static Future<void> deleteMedication(String medicationId) =>
+      _deleteProfileMedicalRecord('medications', medicationId);
+
     }
     return response.bodyBytes;
   }
