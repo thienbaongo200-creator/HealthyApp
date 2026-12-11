@@ -4,6 +4,7 @@ import 'package:frontend/services/api_service.dart';
 import 'package:frontend/services/error_mapper.dart';
 import 'package:frontend/theme/app_colors.dart';
 import 'package:frontend/theme/app_spacing.dart';
+import 'package:frontend/utils/vietnamese_date_time.dart';
 import 'package:frontend/widgets/widgets.dart';
 
 enum _MetricType {
@@ -140,8 +141,7 @@ class _QuickAddScreenState extends State<QuickAddScreen> {
     });
   }
 
-  String _formatDateTime(DateTime value) =>
-      '${value.day.toString().padLeft(2, '0')}/${value.month.toString().padLeft(2, '0')}/${value.year} · ${value.hour.toString().padLeft(2, '0')}:${value.minute.toString().padLeft(2, '0')}';
+  String _formatDateTime(DateTime value) => formatVietnamDateTime(value);
 
   Widget _numberField({
     required TextEditingController controller,
@@ -365,6 +365,8 @@ class _QuickAddScreenState extends State<QuickAddScreen> {
           'value': value,
           'value_secondary': ?secondary,
           'unit': unit,
+          if (_noteController.text.trim().isNotEmpty)
+            'note': _noteController.text.trim(),
           'measured_at': measuredAt,
           if (startTime != null)
             'start_time': startTime.toUtc().toIso8601String(),
@@ -564,7 +566,7 @@ class _QuickAddScreenState extends State<QuickAddScreen> {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          'Bản ghi được lưu an toàn trên thiết bị. Các chỉ số nhập tay chưa đồng bộ lên máy chủ.',
+                          'Ghi chú được gửi cùng chỉ số khi lưu thành công. Nếu lưu lỗi, nội dung chưa được đồng bộ.',
                           style: Theme.of(context).textTheme.bodySmall,
                         ),
                         const SizedBox(height: 18),

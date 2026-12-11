@@ -115,7 +115,12 @@ class _NavigationItem extends StatelessWidget {
               color: color,
               fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
             ),
-            child: Text(label, maxLines: 1),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+            ),
           ),
         ],
       ),

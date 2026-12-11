@@ -4,6 +4,7 @@ import 'package:frontend/services/error_mapper.dart';
 import 'package:frontend/state/profile_selection.dart';
 import 'package:frontend/theme/app_colors.dart';
 import 'package:frontend/theme/app_spacing.dart';
+import 'package:frontend/utils/vietnamese_date_time.dart';
 import 'package:frontend/widgets/widgets.dart';
 import 'main_navigation_wrapper.dart';
 import 'quick_add_screen.dart';
@@ -13,10 +14,13 @@ class HealthJournalScreen extends StatefulWidget {
     super.key,
     this.initialMember = 'Tôi',
     this.initialProfileId,
+    this.loadMeasurements,
   });
 
   final String initialMember;
   final String? initialProfileId;
+  final Future<List<Map<String, dynamic>>> Function(String? profileId)?
+  loadMeasurements;
 
   @override
   State<HealthJournalScreen> createState() => _HealthJournalScreenState();
@@ -108,9 +112,9 @@ class _HealthJournalScreenState extends State<HealthJournalScreen> {
       _error = null;
     });
     try {
-      final measurements = await ApiService.fetchHealthMeasurements(
-        profileId: _profileId,
-      );
+      final measurements =
+          await (widget.loadMeasurements?.call(_profileId) ??
+              ApiService.fetchHealthMeasurements(profileId: _profileId));
       if (!mounted || requestId != _loadRequestId) return;
       setState(() {
         _measurements = measurements;
@@ -209,6 +213,7 @@ class _HealthJournalScreenState extends State<HealthJournalScreen> {
             'WEAR_OS' => 'Thiết bị Wear OS',
             _ => 'Nguồn dữ liệu không xác định',
           },
+          note: record['note']?.toString().trim() ?? '',
         ),
       );
     }
@@ -286,11 +291,9 @@ class _HealthJournalScreenState extends State<HealthJournalScreen> {
     }
   }
 
-  String _dateLabel(DateTime date) =>
-      '${date.day.toString().padLeft(2, '0')}/${date.month.toString().padLeft(2, '0')}/${date.year}';
+  String _dateLabel(DateTime date) => formatVietnamDate(date);
 
-  String _timeLabel(DateTime date) =>
-      '${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';
+  String _timeLabel(DateTime date) => formatVietnamTimeOfDay(date);
 
   Future<void> _openQuickAdd() async {
     final saved = await Navigator.of(context).push<bool>(
@@ -528,63 +531,77 @@ class _HealthJournalScreenState extends State<HealthJournalScreen> {
             ),
           ),
           Expanded(
-            child: AppCard(
-              padding: const EdgeInsets.all(AppSpacing.x4),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Text(
-                        _timeLabel(entry.measuredAt),
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                      const Spacer(),
-                      Flexible(
-                        child: Text(
-                          entry.source,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.end,
-                          style: Theme.of(context).textTheme.bodySmall,
+            child: GestureDetector(
+              onTap: entry.note.isEmpty ? null : () => _showEntryNote(entry),
+              child: AppCard(
+                padding: const EdgeInsets.all(AppSpacing.x4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          _timeLabel(entry.measuredAt),
+                          style: Theme.of(context).textTheme.titleMedium,
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: AppSpacing.x2),
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      Icon(entry.icon, color: _teal, size: 20),
-                      const SizedBox(width: AppSpacing.x2),
-                      Expanded(
-                        child: Text(
-                          entry.label,
-                          style: Theme.of(context).textTheme.bodyMedium,
-                        ),
-                      ),
-                      const SizedBox(width: AppSpacing.x2),
-                      Flexible(
-                        child: Text.rich(
-                          TextSpan(
-                            children: [
-                              TextSpan(
-                                text: entry.value,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                              TextSpan(text: ' ${entry.unit}'),
-                            ],
+                        const Spacer(),
+                        Flexible(
+                          child: Text(
+                            entry.source,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.end,
+                            style: Theme.of(context).textTheme.bodySmall,
                           ),
-                          maxLines: 2,
-                          textAlign: TextAlign.end,
-                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: AppSpacing.x2),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        Icon(entry.icon, color: _teal, size: 20),
+                        const SizedBox(width: AppSpacing.x2),
+                        Expanded(
+                          child: Text(
+                            entry.label,
+                            style: Theme.of(context).textTheme.bodyMedium,
+                          ),
+                        ),
+                        const SizedBox(width: AppSpacing.x2),
+                        Flexible(
+                          child: Text.rich(
+                            TextSpan(
+                              children: [
+                                TextSpan(
+                                  text: entry.value,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                TextSpan(text: ' ${entry.unit}'),
+                              ],
+                            ),
+                            maxLines: 2,
+                            textAlign: TextAlign.end,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (entry.note.isNotEmpty) ...[
+                      const SizedBox(height: AppSpacing.x1),
+                      Text(
+                        entry.note,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: AppColors.textSecondary,
                         ),
                       ),
                     ],
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -593,6 +610,33 @@ class _HealthJournalScreenState extends State<HealthJournalScreen> {
     ),
   );
 
+  Future<void> _showEntryNote(_JournalEntry entry) =>
+      showModalBottomSheet<void>(
+        context: context,
+        showDragHandle: true,
+        builder: (context) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(
+              AppSpacing.x4,
+              AppSpacing.x2,
+              AppSpacing.x4,
+              AppSpacing.x6,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${entry.label} · ${_timeLabel(entry.measuredAt)}',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                const SizedBox(height: AppSpacing.x2),
+                Text(entry.note, style: Theme.of(context).textTheme.bodyMedium),
+              ],
+            ),
+          ),
+        ),
+      );
 }
 
 class _JournalEntry {
@@ -603,6 +647,7 @@ class _JournalEntry {
     required this.value,
     required this.unit,
     required this.source,
+    required this.note,
   });
 
   final DateTime measuredAt;
@@ -611,4 +656,5 @@ class _JournalEntry {
   final String value;
   final String unit;
   final String source;
+  final String note;
 }

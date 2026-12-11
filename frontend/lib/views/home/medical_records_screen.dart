@@ -9,6 +9,51 @@ import 'package:frontend/theme/app_spacing.dart';
 import 'package:frontend/widgets/widgets.dart';
 import 'package:frontend/widgets/profile_context_banner.dart';
 
+String medicalRecordEnumLabel(
+  String? value, {
+  String fallback = 'Không xác định',
+}) => switch (value) {
+  'MILD' => 'Nhẹ',
+  'MODERATE' => 'Trung bình',
+  'SEVERE' => 'Nặng',
+  'ACTIVE' => 'Đang dùng',
+  'COMPLETED' => 'Đã hoàn tất',
+  'DISCONTINUED' => 'Đã ngừng',
+  _ => fallback,
+};
+
+class MedicalRecordSectionSelector extends StatelessWidget {
+  const MedicalRecordSectionSelector({
+    super.key,
+    required this.selectedSection,
+    required this.onSelected,
+  });
+
+  final int selectedSection;
+  final ValueChanged<int> onSelected;
+
+  @override
+  Widget build(BuildContext context) => Wrap(
+    spacing: AppSpacing.x1,
+    runSpacing: AppSpacing.x1,
+    children: [
+      for (final item in const [
+        (0, 'Tài liệu', Icons.folder_outlined),
+        (1, 'Dị ứng', Icons.warning_amber_outlined),
+        (2, 'Thuốc', Icons.medication_outlined),
+        (3, 'Xét nghiệm', Icons.biotech_outlined),
+        (4, 'Bệnh sử', Icons.medical_information_outlined),
+      ])
+        ChoiceChip(
+          avatar: Icon(item.$3, size: 18),
+          label: Text(item.$2),
+          selected: selectedSection == item.$1,
+          onSelected: (_) => onSelected(item.$1),
+        ),
+    ],
+  );
+}
+
 class MedicalRecordsScreen extends StatefulWidget {
   const MedicalRecordsScreen({super.key});
 
@@ -19,13 +64,12 @@ class MedicalRecordsScreen extends StatefulWidget {
 class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
   static const _teal = AppColors.primary;
 
-  // TODO(SCR-07): Add profile-scoped CRUD for MedicalHistory, Allergy, Visit,
-  // Medication, and LabResult. This screen currently manages uploaded documents only.
-
   List<Map<String, dynamic>> _profiles = [];
   List<Map<String, dynamic>> _documents = [];
   List<Map<String, dynamic>> _allergies = [];
   List<Map<String, dynamic>> _medications = [];
+  List<Map<String, dynamic>> _labResults = [];
+  List<Map<String, dynamic>> _histories = [];
   String? _profileId;
   int _section = 0;
   bool _isLoading = true;
@@ -54,18 +98,26 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
 
   void _onProfileSelectionChanged() {
     final selectedProfileId = _profileSelection?.selectedProfileId;
-    if (!mounted ||
-        selectedProfileId == null ||
-        selectedProfileId == _profileId) {
+    if (!mounted || selectedProfileId == _profileId) {
       return;
     }
     setState(() {
       _profileId = selectedProfileId;
+      if (selectedProfileId == null) _profiles = [];
       _documents = [];
       _allergies = [];
       _medications = [];
+      _labResults = [];
+      _histories = [];
+      _error = null;
+      _recordError = null;
+      _isLoading = selectedProfileId != null;
     });
-    _loadData();
+    if (selectedProfileId != null) {
+      _loadData();
+    } else {
+      ++_loadRequestId;
+    }
   }
 
   Future<void> _loadData() async {
@@ -97,6 +149,14 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
       final medications = selectedProfileId == null
           ? <Map<String, dynamic>>[]
           : await ApiService.fetchMedications(profileId: selectedProfileId);
+      final labResults = selectedProfileId == null
+          ? <Map<String, dynamic>>[]
+          : await ApiService.fetchLabResults(profileId: selectedProfileId);
+      final histories = selectedProfileId == null
+          ? <Map<String, dynamic>>[]
+          : await ApiService.fetchMedicalHistories(
+              profileId: selectedProfileId,
+            );
       if (!mounted ||
           requestId != _loadRequestId ||
           selectedProfileId != selection.selectedProfileId) {
@@ -111,6 +171,8 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
         _documents = documents;
         _allergies = allergies;
         _medications = medications;
+        _labResults = labResults;
+        _histories = histories;
         _recordError = null;
         _isLoading = false;
       });
@@ -182,9 +244,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
       _showMessage('Đã tải tài liệu lên.');
     } catch (error) {
       if (mounted) {
-        _showMessage(
-          error is ApiException ? error.message : 'Không thể tải tài liệu lên.',
-        );
+        _showMessage(ErrorMapper.toUserMessage(error.toString()));
       }
     } finally {
       if (mounted) setState(() => _isUploading = false);
@@ -217,11 +277,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
       }
     } catch (error) {
       if (mounted) {
-        _showMessage(
-          error is ApiException
-              ? error.message
-              : 'Không thể tải tài liệu xuống.',
-        );
+        _showMessage(ErrorMapper.toUserMessage(error.toString()));
       }
     }
   }
@@ -357,9 +413,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
       _showMessage('Đã xóa tài liệu.');
     } catch (error) {
       if (mounted) {
-        _showMessage(
-          error is ApiException ? error.message : 'Không thể xóa tài liệu.',
-        );
+        _showMessage(ErrorMapper.toUserMessage(error.toString()));
       }
     }
   }
@@ -483,6 +537,221 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
     }
   }
 
+  Future<void> _editStructuredRecord({
+    required bool labResult,
+    Map<String, dynamic>? existing,
+  }) async {
+    final profileId = _profileId;
+    if (!_canEditRecords || profileId == null || _isSavingRecord) return;
+    final draft = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (_) =>
+          LabHistoryFormDialog(labResult: labResult, initial: existing),
+    );
+    if (draft == null || !mounted) return;
+    setState(() {
+      _isSavingRecord = true;
+      _recordError = null;
+    });
+    try {
+      final id = existing?['id']?.toString();
+      if (labResult) {
+        if (id == null) {
+          await ApiService.createLabResult(draft, profileId: profileId);
+        } else {
+          await ApiService.updateLabResult(id, draft, profileId: profileId);
+        }
+        final rows = await ApiService.fetchLabResults(profileId: profileId);
+        if (!mounted || profileId != _profileId) return;
+        _labResults = rows;
+      } else {
+        if (id == null) {
+          await ApiService.createMedicalHistory(draft, profileId: profileId);
+        } else {
+          await ApiService.updateMedicalHistory(
+            id,
+            draft,
+            profileId: profileId,
+          );
+        }
+        final rows = await ApiService.fetchMedicalHistories(
+          profileId: profileId,
+        );
+        if (!mounted || profileId != _profileId) return;
+        _histories = rows;
+      }
+      if (!mounted || profileId != _profileId) return;
+      setState(() {});
+      _showMessage(
+        labResult ? 'Đã lưu kết quả xét nghiệm.' : 'Đã lưu bệnh sử.',
+      );
+    } catch (error) {
+      if (mounted && profileId == _profileId) {
+        setState(
+          () => _recordError = ErrorMapper.toUserMessage(error.toString()),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSavingRecord = false);
+    }
+  }
+
+  Future<void> _deleteStructuredRecord({
+    required bool labResult,
+    required Map<String, dynamic> record,
+  }) async {
+    final profileId = _profileId;
+    final id = record['id']?.toString();
+    if (!_canEditRecords ||
+        profileId == null ||
+        id == null ||
+        _isSavingRecord) {
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(labResult ? 'Xóa xét nghiệm?' : 'Xóa bệnh sử?'),
+        content: const Text('Bản ghi này sẽ bị xóa khỏi hồ sơ.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Xóa'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() {
+      _isSavingRecord = true;
+      _recordError = null;
+    });
+    try {
+      if (labResult) {
+        await ApiService.deleteLabResult(id);
+        final rows = await ApiService.fetchLabResults(profileId: profileId);
+        if (!mounted || profileId != _profileId) return;
+        _labResults = rows;
+      } else {
+        await ApiService.deleteMedicalHistory(id);
+        final rows = await ApiService.fetchMedicalHistories(
+          profileId: profileId,
+        );
+        if (!mounted || profileId != _profileId) return;
+        _histories = rows;
+      }
+      if (!mounted || profileId != _profileId) return;
+      setState(() {});
+      _showMessage(
+        labResult ? 'Đã xóa kết quả xét nghiệm.' : 'Đã xóa bệnh sử.',
+      );
+    } catch (error) {
+      if (mounted && profileId == _profileId) {
+        setState(
+          () => _recordError = ErrorMapper.toUserMessage(error.toString()),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSavingRecord = false);
+    }
+  }
+
+  Widget _structuredRecordsSection({required bool labResult}) {
+    final records = labResult ? _labResults : _histories;
+    final title = labResult ? 'Xét nghiệm' : 'Bệnh sử';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(child: SectionHeader(title: title)),
+            if (_canEditRecords)
+              FilledButton.icon(
+                onPressed: _isSavingRecord
+                    ? null
+                    : () => _editStructuredRecord(labResult: labResult),
+                icon: const Icon(Icons.add),
+                label: Text(labResult ? 'Thêm xét nghiệm' : 'Thêm bệnh sử'),
+              ),
+          ],
+        ),
+        if (!_canEditRecords)
+          const Text('Hồ sơ này chỉ cho phép xem thông tin y tế.'),
+        if (_isSavingRecord) const LinearProgressIndicator(),
+        if (_recordError != null)
+          ErrorState(message: _recordError!, onRetry: _loadData)
+        else if (records.isEmpty)
+          EmptyState(
+            icon: labResult
+                ? Icons.biotech_outlined
+                : Icons.medical_information_outlined,
+            title: labResult ? 'Chưa có kết quả xét nghiệm' : 'Chưa có bệnh sử',
+            message: 'Thông tin sẽ hiển thị tại đây.',
+            action: _canEditRecords
+                ? PrimaryButton(
+                    label: labResult ? 'Thêm xét nghiệm' : 'Thêm bệnh sử',
+                    icon: Icons.add,
+                    onPressed: _isSavingRecord
+                        ? null
+                        : () => _editStructuredRecord(labResult: labResult),
+                  )
+                : null,
+          )
+        else
+          for (final record in records)
+            AppCard(
+              margin: const EdgeInsets.only(top: AppSpacing.x2),
+              child: ListTile(
+                title: Text(
+                  (record[labResult ? 'test_name' : 'condition'] ?? '')
+                      .toString(),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(
+                  labResult
+                      ? '${record['result'] ?? ''} ${record['unit'] ?? ''} · ${_formatRecordDate(record['tested_at'])}\nKhoảng tham chiếu: ${record['reference_range'] ?? 'Chưa ghi'}'
+                      : '${record['description'] ?? 'Chưa có mô tả'}${record['diagnosed_at'] == null ? '' : '\nNgày chẩn đoán: ${_formatRecordDate(record['diagnosed_at'])}'}',
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                isThreeLine: true,
+                trailing: _canEditRecords
+                    ? Wrap(
+                        children: [
+                          IconButton(
+                            tooltip: 'Sửa',
+                            onPressed: _isSavingRecord
+                                ? null
+                                : () => _editStructuredRecord(
+                                    labResult: labResult,
+                                    existing: record,
+                                  ),
+                            icon: const Icon(Icons.edit_outlined),
+                          ),
+                          IconButton(
+                            tooltip: 'Xóa',
+                            onPressed: _isSavingRecord
+                                ? null
+                                : () => _deleteStructuredRecord(
+                                    labResult: labResult,
+                                    record: record,
+                                  ),
+                            icon: const Icon(Icons.delete_outline),
+                          ),
+                        ],
+                      )
+                    : null,
+              ),
+            ),
+      ],
+    );
+  }
+
   Widget _recordsSection({required bool allergy}) {
     final records = allergy ? _allergies : _medications;
     final heading = allergy ? 'Dị ứng' : 'Thuốc';
@@ -510,6 +779,8 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
         if (_isSavingRecord) const LinearProgressIndicator(),
         if (_recordError != null)
           ErrorState(message: _recordError!, onRetry: _loadData)
+        else if (_error != null)
+          ErrorState(message: _error!, onRetry: _loadData)
         else if (records.isEmpty)
           EmptyState(
             icon: allergy
@@ -542,14 +813,14 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
                 ),
                 subtitle: Text(
                   allergy
-                      ? 'Mức độ: ${record['severity']?.toString().isNotEmpty == true ? record['severity'] : 'Chưa ghi'}'
+                      ? 'Mức độ: ${medicalRecordEnumLabel(record['severity']?.toString(), fallback: 'Chưa ghi')}'
                             '${record['reaction']?.toString().isNotEmpty == true ? '\nPhản ứng: ${record['reaction']}' : ''}'
                             '${record['is_active'] == false ? '\nKhông còn hoạt động' : ''}'
                       : '${record['dosage']?.toString().isNotEmpty == true ? 'Liều: ${record['dosage']} · ' : ''}'
                             '${record['frequency']?.toString().isNotEmpty == true ? 'Tần suất: ${record['frequency']} · ' : ''}'
-                            'Trạng thái: ${record['status'] ?? 'ACTIVE'}'
-                            '${record['start_date'] == null ? '' : '\nBắt đầu: ${record['start_date']}'}'
-                            '${record['end_date'] == null ? '' : ' · Kết thúc: ${record['end_date']}'}',
+                            'Trạng thái: ${medicalRecordEnumLabel(record['status']?.toString())}'
+                            '${record['start_date'] == null ? '' : '\nBắt đầu: ${_formatRecordDate(record['start_date'])}'}'
+                            '${record['end_date'] == null ? '' : ' · Kết thúc: ${_formatRecordDate(record['end_date'])}'}',
                 ),
                 isThreeLine: true,
                 trailing: _canEditRecords
@@ -593,6 +864,19 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
     'IMAGING' => 'Chẩn đoán hình ảnh',
     _ => 'Tài liệu khác',
   };
+
+  String _formatRecordDate(dynamic value) {
+    final raw = value?.toString() ?? '';
+    // Keep the calendar date returned by Django instead of converting a
+    // midnight UTC timestamp to the previous local day.
+    final date = DateTime.tryParse(
+      raw.length >= 10 ? raw.substring(0, 10) : raw,
+    );
+    if (date == null) return '';
+    final day = date.day.toString().padLeft(2, '0');
+    final month = date.month.toString().padLeft(2, '0');
+    return '$day/$month/${date.year}';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -691,31 +975,18 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
                           ],
                           onChanged: _selectProfile,
                         ),
-                      SegmentedButton<int>(
-                        segments: const [
-                          ButtonSegment(
-                            value: 0,
-                            label: Text('T?i li?u'),
-                            icon: Icon(Icons.folder_outlined),
-                          ),
-                          ButtonSegment(
-                            value: 1,
-                            label: Text('D? ?ng'),
-                            icon: Icon(Icons.warning_amber_outlined),
-                          ),
-                          ButtonSegment(
-                            value: 2,
-                            label: Text('Thu?c'),
-                            icon: Icon(Icons.medication_outlined),
-                          ),
-                        ],
-                        selected: {_section},
-                        onSelectionChanged: (selection) =>
-                            setState(() => _section = selection.first),
+                      MedicalRecordSectionSelector(
+                        selectedSection: _section,
+                        onSelected: (section) =>
+                            setState(() => _section = section),
                       ),
                       const SizedBox(height: AppSpacing.x3),
                       if (_section == 1) _recordsSection(allergy: true),
                       if (_section == 2) _recordsSection(allergy: false),
+                      if (_section == 3)
+                        _structuredRecordsSection(labResult: true),
+                      if (_section == 4)
+                        _structuredRecordsSection(labResult: false),
                       if (_section == 0) ...[
                         const SizedBox(height: AppSpacing.x4),
                         const SectionHeader(title: 'Tài liệu y tế'),
@@ -776,6 +1047,226 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
   }
 }
 
+class LabHistoryFormDialog extends StatefulWidget {
+  const LabHistoryFormDialog({super.key, required this.labResult, this.initial});
+  final bool labResult;
+  final Map<String, dynamic>? initial;
+
+  @override
+  State<LabHistoryFormDialog> createState() => _LabHistoryFormDialogState();
+}
+
+class _LabHistoryFormDialogState extends State<LabHistoryFormDialog> {
+  static const _otherUnit = '__OTHER__';
+  static const _unitOptions = [
+    'mmol/L', 'mg/dL', 'g/dL', 'g/L', '%', 'U/L', 'IU/L', 'µmol/L',
+    'mEq/L', 'mmHg', '×10^9/L', '×10^12/L', 'ng/mL', 'pg/mL',
+  ];
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _name;
+  late final TextEditingController _result;
+  late final TextEditingController _unit;
+  late final TextEditingController _range;
+  late final TextEditingController _date;
+  late final TextEditingController _notes;
+  String? _selectedUnit;
+
+  @override
+  void initState() {
+    super.initState();
+    final row = widget.initial ?? const <String, dynamic>{};
+    _name = TextEditingController(
+      text: (row[widget.labResult ? 'test_name' : 'condition'] ?? '')
+          .toString(),
+    );
+    _result = TextEditingController(text: (row['result'] ?? '').toString());
+    _unit = TextEditingController(text: (row['unit'] ?? '').toString());
+    final existingUnit = _unit.text.trim();
+    _selectedUnit = existingUnit.isEmpty
+        ? ''
+        : _unitOptions.contains(existingUnit) ? existingUnit : _otherUnit;
+    _range = TextEditingController(
+      text: (row['reference_range'] ?? '').toString(),
+    );
+    final rawDate = row[widget.labResult ? 'tested_at' : 'diagnosed_at']
+        ?.toString();
+    final parsedDate = DateTime.tryParse(rawDate ?? '');
+    _date = TextEditingController(
+      text: parsedDate == null
+          ? ''
+          : '${parsedDate.day.toString().padLeft(2, '0')}/${parsedDate.month.toString().padLeft(2, '0')}/${parsedDate.year}',
+    );
+    _notes = TextEditingController(
+      text: (row[widget.labResult ? 'notes' : 'description'] ?? '').toString(),
+    );
+  }
+
+  @override
+  void dispose() {
+    for (final controller in [_name, _result, _unit, _range, _date, _notes]) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  DateTime? _parsedDate() {
+    final parts = _date.text.trim().split('/');
+    if (parts.length != 3) return null;
+    final day = int.tryParse(parts[0]);
+    final month = int.tryParse(parts[1]);
+    final year = int.tryParse(parts[2]);
+    if (day == null || month == null || year == null) return null;
+    final date = DateTime(year, month, day);
+    return date.day == day && date.month == month && date.year == year
+        ? date
+        : null;
+  }
+
+  String? _validateDate(String? value) {
+    if (!widget.labResult && (value?.trim().isEmpty ?? true)) return null;
+    return _parsedDate() == null ? 'Nhập ngày theo dạng dd/MM/yyyy.' : null;
+  }
+
+  void _submit() {
+    if (!_formKey.currentState!.validate()) return;
+    final date = _parsedDate();
+    final dateOnly = date == null
+        ? null
+        : '${date.year.toString().padLeft(4, '0')}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
+    Navigator.pop(
+      context,
+      widget.labResult
+          ? <String, dynamic>{
+              'visit': null,
+              'test_name': _name.text.trim(),
+              'result': _result.text.trim().replaceAll(',', '.'),
+              'unit': _unit.text.trim(),
+              'reference_range': _range.text.trim(),
+              'tested_at': '${dateOnly}T00:00:00Z',
+              'notes': _notes.text.trim(),
+            }
+          : <String, dynamic>{
+              'condition': _name.text.trim(),
+              'description': _notes.text.trim(),
+              'diagnosed_at': dateOnly,
+            },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(
+      widget.labResult
+          ? (widget.initial == null ? 'Thêm xét nghiệm' : 'Sửa xét nghiệm')
+          : (widget.initial == null ? 'Thêm bệnh sử' : 'Sửa bệnh sử'),
+    ),
+    content: Form(
+      key: _formKey,
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextFormField(
+              controller: _name,
+              decoration: InputDecoration(
+                labelText: widget.labResult
+                    ? 'Tên xét nghiệm'
+                    : 'Bệnh nền / tình trạng',
+              ),
+              validator: (value) => value == null || value.trim().isEmpty
+                  ? 'Trường này là bắt buộc.'
+                  : null,
+            ),
+            if (widget.labResult) ...[
+              TextFormField(
+                controller: _result,
+                decoration: const InputDecoration(labelText: 'Kết quả'),
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                validator: (value) =>
+                    double.tryParse(
+                          (value ?? '').trim().replaceAll(',', '.'),
+                        ) ==
+                        null
+                    ? 'Kết quả phải là số.'
+                    : null,
+              ),
+              DropdownButtonFormField<String>(
+                key: const Key('lab-unit-dropdown'),
+                initialValue: _selectedUnit,
+                decoration: const InputDecoration(labelText: 'Đơn vị'),
+                items: [
+                  const DropdownMenuItem(value: '', child: Text('Không chọn')),
+                  for (final unit in _unitOptions)
+                    DropdownMenuItem(value: unit, child: Text(unit)),
+                  const DropdownMenuItem(
+                    value: _otherUnit,
+                    child: Text('Khác'),
+                  ),
+                ],
+                onChanged: (value) => setState(() {
+                  _selectedUnit = value;
+                  if (value != null && value != _otherUnit && value.isNotEmpty) {
+                    _unit.text = value;
+                  } else if (value == '') {
+                    _unit.clear();
+                  }
+                }),
+              ),
+              if (_selectedUnit == _otherUnit)
+                TextFormField(
+                  key: const Key('lab-custom-unit'),
+                  controller: _unit,
+                  decoration: const InputDecoration(labelText: 'Đơn vị khác'),
+                ),
+              TextFormField(
+                controller: _range,
+                decoration: const InputDecoration(
+                  labelText: 'Khoảng tham chiếu',
+                  hintText: '3.9-5.5',
+                ),
+              ),
+              const Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'Nhập khoảng như 3.9-5.5 hoặc một ngưỡng như >= 3.9.',
+                ),
+              ),
+            ] else
+              TextFormField(
+                controller: _notes,
+                decoration: const InputDecoration(labelText: 'Mô tả'),
+              ),
+            TextFormField(
+              controller: _date,
+              decoration: InputDecoration(
+                labelText: widget.labResult
+                    ? 'Ngày xét nghiệm'
+                    : 'Ngày chẩn đoán (dd/MM/yyyy, tùy chọn)',
+                hintText: widget.labResult ? 'dd/MM/yyyy' : null,
+              ),
+              validator: _validateDate,
+            ),
+            if (widget.labResult)
+              TextFormField(
+                controller: _notes,
+                decoration: const InputDecoration(labelText: 'Ghi chú'),
+              ),
+          ],
+        ),
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Hủy'),
+      ),
+      FilledButton(onPressed: _submit, child: const Text('Lưu')),
+    ],
+  );
+}
+
 class _MedicalRecordFormDialog extends StatefulWidget {
   const _MedicalRecordFormDialog({required this.allergy, this.initial});
 
@@ -826,7 +1317,7 @@ class _MedicalRecordFormDialogState extends State<_MedicalRecordFormDialog> {
       text: (initial['instructions'] ?? '').toString(),
     );
     _severity =
-        const {'MILD', 'MODERATE', 'SEVERE'}.contains(initial['severity'])
+        const {'', 'MILD', 'MODERATE', 'SEVERE'}.contains(initial['severity'])
         ? initial['severity'].toString()
         : 'MILD';
     _status =
@@ -937,6 +1428,7 @@ class _MedicalRecordFormDialogState extends State<_MedicalRecordFormDialog> {
                 initialValue: _severity,
                 decoration: const InputDecoration(labelText: 'Mức độ'),
                 items: const [
+                  DropdownMenuItem(value: '', child: Text('Chưa ghi')),
                   DropdownMenuItem(value: 'MILD', child: Text('Nhẹ')),
                   DropdownMenuItem(
                     value: 'MODERATE',
@@ -988,14 +1480,13 @@ class _MedicalRecordFormDialogState extends State<_MedicalRecordFormDialog> {
                 ),
               ),
               DropdownButtonFormField<String>(
-                initialValue: _status,
+                initialValue: _status == 'COMPLETED' ? null : _status,
                 decoration: const InputDecoration(labelText: 'Trạng thái'),
+                hint: _status == 'COMPLETED'
+                    ? const Text('Đã hoàn tất (bản ghi cũ)')
+                    : null,
                 items: const [
                   DropdownMenuItem(value: 'ACTIVE', child: Text('Đang dùng')),
-                  DropdownMenuItem(
-                    value: 'COMPLETED',
-                    child: Text('Đã hoàn tất'),
-                  ),
                   DropdownMenuItem(
                     value: 'DISCONTINUED',
                     child: Text('Đã ngừng'),

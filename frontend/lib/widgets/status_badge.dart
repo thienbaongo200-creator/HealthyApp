@@ -44,11 +44,15 @@ class StatusBadge extends StatelessWidget {
             Icon(icon, size: 14, color: _color),
             const SizedBox(width: 4),
           ],
-          Text(
-            label,
-            style: Theme.of(context).textTheme.labelMedium?.copyWith(
-              color: _color,
-              fontWeight: FontWeight.w600,
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                color: _color,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         ],

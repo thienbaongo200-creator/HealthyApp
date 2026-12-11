@@ -10,6 +10,7 @@ import 'package:frontend/services/risk_message_mapper.dart';
 import 'package:frontend/state/profile_selection.dart';
 import 'package:frontend/theme/app_colors.dart';
 import 'package:frontend/theme/app_spacing.dart';
+import 'package:frontend/utils/vietnamese_date_time.dart';
 import 'package:frontend/views/home/quick_add_screen.dart';
 import 'package:frontend/widgets/widgets.dart';
 
@@ -18,10 +19,21 @@ class AiAssistantScreen extends StatefulWidget {
     super.key,
     this.initialMember = 'Tôi',
     this.initialProfileId,
+    this.loadProfiles,
+    this.loadInsights,
+    this.loadConversations,
+    this.loadConversationMessages,
   });
 
   final String initialMember;
   final String? initialProfileId;
+  final Future<List<Map<String, dynamic>>> Function()? loadProfiles;
+  final Future<List<Map<String, dynamic>>> Function(String profileId)?
+  loadInsights;
+  final Future<List<Map<String, dynamic>>> Function(String profileId)?
+  loadConversations;
+  final Future<List<Map<String, dynamic>>> Function(String conversationId)?
+  loadConversationMessages;
 
   @override
   State<AiAssistantScreen> createState() => _AiAssistantScreenState();
@@ -41,6 +53,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
   late String _selectedMember;
   final _messageController = TextEditingController();
   final _scrollController = ScrollController();
+  bool _keyboardVisible = false;
   final AiApiService _aiApiService = AiApiService();
   final List<_ChatMessage> _messages = [
     _ChatMessage(
@@ -64,17 +77,26 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
   int _profileLoadRequest = 0;
   int _conversationLoadRequest = 0;
   bool _analysisLoaded = false;
+  bool _isLoadingSavedAssessment = false;
+  bool _resultIsSaved = false;
+  int _savedAssessmentRequest = 0;
+  DateTime? _assessmentCreatedAt;
+  DateTime? _assessmentPeriodStart;
+  DateTime? _assessmentPeriodEnd;
   String? _analysisError;
   int? _measurementsInPeriod;
   int? _peakHeartRate;
   DateTime? _peakHeartRateAt;
+  bool _heartRateIsPeriodPeak = false;
   String? _riskLevel;
   List<String> _riskWarnings = [];
   List<String> _riskRecommendations = [];
   String? _riskRecommendation;
   String? _riskInterpretation;
   String? _riskGeneratedBy;
-  int? _riskAnalyzedCount;
+  int? _measurementCount;
+  RiskAnalysisMetadata? _riskMetadata;
+  String? _statisticsError;
 
   @override
   void initState() {
@@ -86,7 +108,18 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
   }
 
   void _onTabChanged() {
+    if (_tabController.index != 1) {
+      FocusManager.instance.primaryFocus?.unfocus();
+    }
     if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
+    if (keyboardVisible && !_keyboardVisible) _scrollToBottom();
+    _keyboardVisible = keyboardVisible;
   }
 
   @override
@@ -99,39 +132,107 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
     super.dispose();
   }
 
-  Future<void> _analyzeNow() async {
-    final requestProfileId = _chatProfileId;
+  Future<void> _analyzeNow({String? profileIdOverride}) async {
+    final requestProfileId = profileIdOverride ?? _chatProfileId;
     if (requestProfileId == null) {
       _showMessage('Hồ sơ đang xem chưa sẵn sàng.');
       return;
     }
     setState(() {
       _isAnalyzing = true;
+      _resultIsSaved = false;
       _analysisError = null;
+      _statisticsError = null;
     });
     try {
-      final risk = await _aiApiService.assessRisk(profileId: requestProfileId);
-      final allMeasurements = await ApiService.fetchHealthMeasurements(
-        profileId: requestProfileId,
-      );
-      final cutoff = DateTime.now().subtract(const Duration(days: 7));
+      final outcome =
+          await RiskAnalysisWorkflow(
+            analyze: (profileId) async {
+              final result = await _aiApiService.assessRisk(
+                profileId: profileId,
+              );
+              if (result.profileId != profileId) {
+                throw const FormatException(
+                  'Kết quả phân tích không khớp hồ sơ đang xem.',
+                );
+              }
+              return result;
+            },
+            loadMeasurements: (profileId) =>
+                ApiService.fetchHealthMeasurements(profileId: profileId),
+          ).run(
+            profileId: requestProfileId,
+            onRiskResult: (risk) {
+              if (!mounted || requestProfileId != _chatProfileId) return;
+              final latestHeartRate =
+                  risk.metadata?.latestMeasurements['HEART_RATE'];
+              final rawLatestHeartRate = latestHeartRate?['value'];
+              setState(() {
+                _analysisLoaded = true;
+                _assessmentCreatedAt =
+                    risk.createdAt?.toLocal() ?? DateTime.now();
+                _assessmentPeriodStart = risk.metadata?.periodStart;
+                _assessmentPeriodEnd = risk.metadata?.periodEnd;
+                _measurementCount = risk.metadata?.measurementCount;
+                _measurementsInPeriod =
+                    risk.metadata?.measurementCounts['HEART_RATE'];
+                _peakHeartRate = rawLatestHeartRate is num
+                    ? rawLatestHeartRate.toInt()
+                    : int.tryParse(rawLatestHeartRate?.toString() ?? '');
+                _peakHeartRateAt = DateTime.tryParse(
+                  latestHeartRate?['measured_at']?.toString() ?? '',
+                )?.toLocal();
+                _riskLevel = risk.riskLevel;
+                _riskWarnings = risk.warnings;
+                _riskRecommendations = risk.recommendations;
+                _riskRecommendation = risk.recommendation;
+                _riskInterpretation = risk.generatedBy == 'RULE_AND_AI'
+                    ? risk.interpretation
+                    : null;
+                _riskGeneratedBy = risk.generatedBy;
+                _riskMetadata = risk.metadata;
+                _analysisError = null;
+                _isAnalyzing = false;
+              });
+            },
+          );
+      if (!mounted || requestProfileId != _chatProfileId) return;
+
+      final allMeasurements = outcome.measurements;
+      if (outcome.statisticsError != null || allMeasurements == null) {
+        setState(() {
+          _statisticsError =
+              'Không tải được thống kê đo lường riêng. Kết quả đánh giá nguy cơ vẫn được giữ nguyên.';
+        });
+        _showMessage('Đã có kết quả nguy cơ; thống kê phụ chưa tải được.');
+        return;
+      }
+
+      final metadata = outcome.risk.metadata;
+      final periodStart = metadata?.periodStart;
+      final periodEnd = metadata?.periodEnd;
+      final fallbackCutoff = DateTime.now().subtract(const Duration(days: 7));
+      var recordsInPeriod = 0;
       final recent = <({DateTime measuredAt, int heartRate})>[];
       for (final item in allMeasurements) {
         final measuredAt = DateTime.tryParse(
           item['measured_at']?.toString() ?? '',
-        )?.toLocal();
+        );
+        if (measuredAt == null ||
+            (periodStart != null && measuredAt.isBefore(periodStart)) ||
+            (periodEnd != null && measuredAt.isAfter(periodEnd)) ||
+            (periodStart == null && measuredAt.isBefore(fallbackCutoff))) {
+          continue;
+        }
+        recordsInPeriod++;
         final rawHeartRate = item['measurement_type'] == 'HEART_RATE'
             ? item['value']
             : item['heart_rate'];
         final heartRate = rawHeartRate is num
             ? rawHeartRate.toInt()
             : int.tryParse(rawHeartRate?.toString() ?? '');
-        if (measuredAt == null ||
-            measuredAt.isBefore(cutoff) ||
-            heartRate == null) {
-          continue;
-        }
-        recent.add((measuredAt: measuredAt, heartRate: heartRate));
+        if (heartRate == null) continue;
+        recent.add((measuredAt: measuredAt.toLocal(), heartRate: heartRate));
       }
       recent.sort((a, b) => b.measuredAt.compareTo(a.measuredAt));
       final peakMeasurement = recent.isEmpty
@@ -139,22 +240,17 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
           : recent.reduce((a, b) => a.heartRate >= b.heartRate ? a : b);
       if (!mounted || requestProfileId != _chatProfileId) return;
       setState(() {
-        _analysisLoaded = true;
-        _measurementsInPeriod = recent.length;
-        _peakHeartRate = peakMeasurement?.heartRate;
-        _peakHeartRateAt = peakMeasurement?.measuredAt;
-        _riskLevel = risk.riskLevel;
-        _riskAnalyzedCount = risk.analyzedCount;
-        _riskWarnings = risk.warnings;
-        _riskRecommendations = risk.recommendations;
-        _riskRecommendation = risk.recommendation;
-        _riskInterpretation = risk.interpretation == null
-            ? null
-            : _assistantDisplayText(risk.interpretation!);
-        _riskGeneratedBy = risk.generatedBy;
-        _isAnalyzing = false;
+        _measurementsInPeriod =
+            metadata?.measurementCounts['HEART_RATE'] ?? recent.length;
+        _measurementCount = metadata?.measurementCount ?? recordsInPeriod;
+        _peakHeartRate = peakMeasurement?.heartRate ?? _peakHeartRate;
+        _peakHeartRateAt = peakMeasurement?.measuredAt ?? _peakHeartRateAt;
+        _heartRateIsPeriodPeak = peakMeasurement != null;
+        _statisticsError = null;
       });
-      _showMessage('Đã phân tích ${_riskAnalyzedCount ?? 0} chỉ số gần nhất.');
+      _showMessage(
+        'Đã phân tích ${metadata?.measurementCount ?? recordsInPeriod} phép đo trong khoảng đã chọn.',
+      );
     } catch (error) {
       if (!mounted || requestProfileId != _chatProfileId) return;
       setState(() {
@@ -186,13 +282,21 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
       _measurementsInPeriod = null;
       _peakHeartRate = null;
       _peakHeartRateAt = null;
+      _heartRateIsPeriodPeak = false;
       _riskLevel = null;
       _riskWarnings = [];
       _riskRecommendations = [];
       _riskRecommendation = null;
       _riskInterpretation = null;
       _riskGeneratedBy = null;
-      _riskAnalyzedCount = null;
+      _measurementCount = null;
+      _riskMetadata = null;
+      _statisticsError = null;
+      _resultIsSaved = true;
+      _assessmentCreatedAt = null;
+      _assessmentPeriodStart = null;
+      _assessmentPeriodEnd = null;
+      _isLoadingSavedAssessment = true;
       _isSendingChat = false;
       _isAnalyzing = false;
       _messages
@@ -210,7 +314,8 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
       _chatProfileError = null;
     });
     try {
-      final profiles = await _aiApiService.fetchProfiles();
+      final profiles =
+          await (widget.loadProfiles?.call() ?? _aiApiService.fetchProfiles());
       if (!mounted || requestId != _profileLoadRequest) return;
       final selection = ProfileSelectionScope.of(context);
       selection.setProfiles(profiles);
@@ -233,6 +338,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
       _selectedMember = profileDisplayName(profile);
       setState(() => _chatProfileId = selectedProfileId);
       await _loadConversationHistory(selectedProfileId);
+      await _loadLatestSavedAssessment(selectedProfileId);
     } catch (error) {
       if (!mounted || requestId != _profileLoadRequest) return;
       setState(
@@ -252,9 +358,9 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
       _chatHistoryError = null;
     });
     try {
-      final conversations = await _aiApiService.fetchConversations(
-        profileId: profileId,
-      );
+      final conversations =
+          await (widget.loadConversations?.call(profileId) ??
+              _aiApiService.fetchConversations(profileId: profileId));
       if (!mounted ||
           requestId != _conversationLoadRequest ||
           _chatProfileId != profileId) {
@@ -267,9 +373,10 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
       final conversationId = latestConversation?['id']?.toString();
       final messages = conversationId == null
           ? <Map<String, dynamic>>[]
-          : await _aiApiService.fetchConversationMessages(
-              conversationId: conversationId,
-            );
+          : await (widget.loadConversationMessages?.call(conversationId) ??
+                _aiApiService.fetchConversationMessages(
+                  conversationId: conversationId,
+                ));
       if (!mounted ||
           requestId != _conversationLoadRequest ||
           _chatProfileId != profileId) {
@@ -292,7 +399,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
         return;
       }
       setState(() {
-          _chatHistoryError =
+        _chatHistoryError =
             'Không thể tải lịch sử hội thoại. Vui lòng thử lại.';
       });
     } finally {
@@ -300,6 +407,72 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
           requestId == _conversationLoadRequest &&
           _chatProfileId == profileId) {
         setState(() => _isLoadingConversations = false);
+      }
+    }
+  }
+
+  Future<void> _loadLatestSavedAssessment(String profileId) async {
+    final requestId = ++_savedAssessmentRequest;
+    if (mounted && _chatProfileId == profileId) {
+      setState(() => _isLoadingSavedAssessment = true);
+    }
+    try {
+      final insights =
+          await (widget.loadInsights?.call(profileId) ??
+              ApiService.fetchAIInsights(profileId: profileId));
+      if (!mounted ||
+          requestId != _savedAssessmentRequest ||
+          _chatProfileId != profileId) {
+        return;
+      }
+      final insight = insights.firstWhere(
+        (item) => item['profile_id']?.toString() == profileId,
+        orElse: () => <String, dynamic>{},
+      );
+      final createdAt = DateTime.tryParse(
+        insight['created_at']?.toString() ?? '',
+      );
+      final periodStart = DateTime.tryParse(
+        insight['period_start']?.toString() ?? '',
+      );
+      final periodEnd = DateTime.tryParse(
+        insight['period_end']?.toString() ?? '',
+      );
+      final summary = insight['summary']?.toString() ?? '';
+      final matches = RegExp(r'R\d{2}:').allMatches(summary).toList();
+      final warnings = <String>[];
+      for (var index = 0; index < matches.length; index++) {
+        final start = matches[index].start;
+        final end = index + 1 < matches.length
+            ? matches[index + 1].start
+            : summary.length;
+        warnings.add(
+          RiskMessageMapper.toUserMessage(summary.substring(start, end).trim()),
+        );
+      }
+      setState(() {
+        _analysisLoaded = insight.isNotEmpty;
+        _resultIsSaved = insight.isNotEmpty;
+        _riskLevel = insight['risk_level']?.toString();
+        _riskWarnings = warnings;
+        _riskRecommendation = insight['recommendation']?.toString();
+        _riskGeneratedBy = insight['generated_by']?.toString();
+        _assessmentCreatedAt = createdAt?.toLocal();
+        _assessmentPeriodStart = periodStart?.toLocal();
+        _assessmentPeriodEnd = periodEnd?.toLocal();
+        _analysisError = null;
+      });
+    } catch (_) {
+      if (mounted &&
+          requestId == _savedAssessmentRequest &&
+          _chatProfileId == profileId) {
+        setState(() => _analysisError = 'Không thể tải kết quả đã lưu.');
+      }
+    } finally {
+      if (mounted &&
+          requestId == _savedAssessmentRequest &&
+          _chatProfileId == profileId) {
+        setState(() => _isLoadingSavedAssessment = false);
       }
     }
   }
@@ -314,9 +487,11 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
       _chatHistoryError = null;
     });
     try {
-      final messages = await _aiApiService.fetchConversationMessages(
-        conversationId: conversationId,
-      );
+      final messages =
+          await (widget.loadConversationMessages?.call(conversationId) ??
+              _aiApiService.fetchConversationMessages(
+                conversationId: conversationId,
+              ));
       if (!mounted ||
           requestId != _conversationLoadRequest ||
           _chatProfileId != profileId) {
@@ -362,19 +537,74 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
   String _assistantDisplayText(String raw) {
     final value = raw.trim();
     if (value.isEmpty) return 'Trợ lý chưa trả về nội dung.';
-    if (!value.startsWith('{') && !value.startsWith('[')) return raw;
+    if (!value.startsWith('{') && !value.startsWith('[')) {
+      return _localizeAssistantText(raw);
+    }
     try {
       final decoded = jsonDecode(value);
       if (decoded is Map<String, dynamic>) {
-        for (final key in const ['reply', 'answer', 'message', 'content', 'text']) {
+        for (final key in const [
+          'reply',
+          'answer',
+          'message',
+          'content',
+          'text',
+        ]) {
           final text = decoded[key];
-          if (text is String && text.trim().isNotEmpty) return text.trim();
+          if (text is String && text.trim().isNotEmpty) {
+            return _localizeAssistantText(text.trim());
+          }
         }
       }
     } on FormatException {
       // Avoid showing malformed provider payloads as raw data.
     }
     return 'Trợ lý chưa thể hiển thị phản hồi này. Vui lòng thử lại.';
+  }
+
+  String _localizeAssistantText(String text) {
+    var localized = text
+        .replaceAll(
+          'Đây là thông tin tham khảo theo dữ liệu đã ghi nhận trong cửa sổ ngữ cảnh hiện tại (tối đa 90 ngày), không phải chẩn đoán. ',
+          '',
+        )
+        .replaceAll(
+          'cửa sổ ngữ cảnh hiện tại (tối đa 90 ngày)',
+          '90 ngày gần nhất',
+        );
+    const metricNames = {
+      'BLOOD_PRESSURE': 'Huyết áp',
+      'HEART_RATE': 'Nhịp tim',
+      'BLOOD_GLUCOSE': 'Đường huyết',
+      'BMI': 'BMI',
+      'STEPS': 'Số bước chân',
+      'CALORIES': 'Năng lượng tiêu hao',
+      'WEIGHT': 'Cân nặng',
+      'HEIGHT': 'Chiều cao',
+      'TEMPERATURE': 'Thân nhiệt',
+      'SLEEP': 'Giấc ngủ',
+    };
+    for (final entry in metricNames.entries) {
+      localized = localized.replaceAll(
+        RegExp('\\b${entry.key}\\b'),
+        entry.value,
+      );
+    }
+    localized = localized
+        .replaceAll(RegExp(r'\bR(?:0[1-9]|10)\b:?\s*'), '')
+        .replaceAll('RULE_ONLY', 'chỉ dùng quy tắc nội bộ')
+        .replaceAll('RULE_AND_AI', 'quy tắc và trợ lý AI')
+        .replaceAll('HIGH', 'Cao')
+        .replaceAll('MEDIUM', 'Trung bình')
+        .replaceAll('LOW', 'Thấp');
+    final isoTimestamp = RegExp(
+      r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?',
+    );
+    localized = localized.replaceAllMapped(isoTimestamp, (match) {
+      final date = DateTime.tryParse(match.group(0)!);
+      return date == null ? '' : formatVietnamDateTime(date);
+    });
+    return localized;
   }
 
   _ChatMessage _welcomeMessage() => _ChatMessage(
@@ -384,8 +614,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
     sentAt: DateTime.now(),
   );
 
-  String _timeLabel(DateTime date) =>
-      '${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';
+  String _timeLabel(DateTime date) => formatVietnamTimeOfDay(date);
 
   String get _riskLabel => switch (_riskLevel) {
     'HIGH' => 'Cao',
@@ -393,6 +622,34 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
     'LOW' => 'Thấp',
     _ => 'Chưa đủ dữ liệu',
   };
+
+  String get _analysisWindowLabel {
+    final days = _riskMetadata?.windowDays;
+    if (days == null) return 'khoảng thời gian yêu cầu';
+    final rounded = days.round();
+    return days == rounded.toDouble()
+        ? '$rounded ngày'
+        : '${days.toStringAsFixed(1)} ngày';
+  }
+
+  bool get _savedResultIsStale =>
+      _resultIsSaved &&
+      _assessmentCreatedAt != null &&
+      formatVietnamDate(_assessmentCreatedAt!) !=
+          formatVietnamDate(DateTime.now());
+
+  String? get _latestTemperatureLabel {
+    final latest = _riskMetadata?.latestMeasurements['TEMPERATURE'];
+    if (latest == null) return null;
+    final value = latest['value'];
+    final unit = '°C';
+    final measuredAt = DateTime.tryParse(
+      latest['measured_at']?.toString() ?? '',
+    )?.toLocal();
+    if (value is! num) return null;
+    return 'Thân nhiệt gần nhất trong khoảng: ${value.toString()} $unit'
+        '${measuredAt == null ? '' : ' lúc ${_timeLabel(measuredAt)}'}.';
+  }
 
   void _scrollToBottom() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -485,8 +742,9 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
 
   @override
   Widget build(BuildContext context) {
-    final isChatTab = _tabController.index == 1;
+    final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
     return Scaffold(
+      resizeToAvoidBottomInset: true,
       backgroundColor: AppColors.background,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
@@ -573,6 +831,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
               ),
               TabBar(
                 controller: _tabController,
+                isScrollable: false,
                 labelColor: _teal,
                 unselectedLabelColor: AppColors.textSecondary,
                 indicatorColor: _teal,
@@ -600,29 +859,38 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
           top: false,
           child: TabBarView(
             controller: _tabController,
-            children: [_riskTab(), _chatTab()],
+            children: [
+              Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 900),
+                  child: _riskTab(),
+                ),
+              ),
+              Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 900),
+                  child: _chatTab(),
+                ),
+              ),
+            ],
           ),
         ),
       ),
-      bottomNavigationBar: SafeArea(
-        top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (isChatTab) _messageComposer(),
-            MainNavigationWrapper(
-              selectedIndex: 2,
-              onSelected: (index) {
-                if (index == 0) Navigator.pop(context);
-                if (index == 1 || index == 3) {
-                  _showMessage(index == 1 ? 'Nhật ký' : 'Thiết bị');
-                }
-              },
-              onQuickAdd: _openQuickAdd,
+      bottomNavigationBar: keyboardVisible
+          ? null
+          : SafeArea(
+              top: false,
+              child: MainNavigationWrapper(
+                selectedIndex: 2,
+                onSelected: (index) {
+                  if (index == 0) Navigator.pop(context);
+                  if (index == 1 || index == 3) {
+                    _showMessage(index == 1 ? 'Nhật ký' : 'Thiết bị');
+                  }
+                },
+                onQuickAdd: _openQuickAdd,
+              ),
             ),
-          ],
-        ),
-      ),
     );
   }
 
@@ -634,14 +902,12 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
     }
     final saved = await Navigator.of(context).push<bool>(
       MaterialPageRoute<bool>(
-        builder: (_) => QuickAddScreen(
-          member: _selectedMember,
-          profileId: profileId,
-        ),
+        builder: (_) =>
+            QuickAddScreen(member: _selectedMember, profileId: profileId),
       ),
     );
     if (saved == true && mounted) {
-      await _analyzeNow();
+      await _analyzeNow(profileIdOverride: profileId);
     }
   }
 
@@ -662,16 +928,6 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
         const SizedBox(height: AppSpacing.x3),
         _aiInsightCard(),
         const SizedBox(height: AppSpacing.x4),
-        SizedBox(
-          width: double.infinity,
-          child: PrimaryButton(
-            label: _isAnalyzing ? 'Đang phân tích...' : 'Phân tích ngay',
-            icon: Icons.refresh_rounded,
-            isLoading: _isAnalyzing,
-            onPressed: _isAnalyzing ? null : _analyzeNow,
-          ),
-        ),
-        const SizedBox(height: AppSpacing.x2),
       ],
     ),
   );
@@ -682,11 +938,22 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Expanded(
               child: SectionHeader(title: 'Tổng quan rủi ro sức khỏe'),
             ),
             TextButton.icon(
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                visualDensity: VisualDensity.compact,
+                foregroundColor: _savedResultIsStale
+                    ? AppColors.warning
+                    : _teal,
+                backgroundColor: _savedResultIsStale
+                    ? AppColors.warningSoft
+                    : Colors.transparent,
+              ),
               onPressed: _isAnalyzing ? null : _analyzeNow,
               icon: _isAnalyzing
                   ? const SizedBox.square(
@@ -694,11 +961,11 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Icon(Icons.refresh_rounded, size: 17),
-              label: const Text('Phân tích'),
+              label: Text(_savedResultIsStale ? 'Phân tích lại' : 'Phân tích'),
             ),
           ],
         ),
-        const SizedBox(height: AppSpacing.x4),
+        const SizedBox(height: AppSpacing.x2),
         Text(
           'Kết quả áp dụng cho hồ sơ đang xem, dựa trên nhật ký sức khỏe. '
           'Dữ liệu nhập thủ công là nguồn chính; Wear OS chỉ bổ sung khi có.',
@@ -707,10 +974,10 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
         const SizedBox(height: AppSpacing.x1),
         Text(
           'Các quy tắc hiện sàng lọc nhịp tim, bước chân, calo, huyết áp, '
-          'giấc ngủ và thân nhiệt trong 7 ngày gần nhất.',
+          'giấc ngủ và thân nhiệt trong $_analysisWindowLabel.',
           style: Theme.of(context).textTheme.bodySmall,
         ),
-        const SizedBox(height: AppSpacing.x3),
+        const SizedBox(height: AppSpacing.x2),
         StatusBadge(
           label: _analysisLoaded
               ? (_riskLevel == 'UNKNOWN'
@@ -729,7 +996,42 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
               ? Icons.help_outline_rounded
               : Icons.check_circle_rounded,
         ),
-        const SizedBox(height: AppSpacing.x3),
+        if (_isLoadingSavedAssessment) ...[
+          const SizedBox(height: AppSpacing.x2),
+          const LinearProgressIndicator(),
+        ],
+        if (_analysisLoaded && _resultIsSaved) ...[
+          const SizedBox(height: AppSpacing.x1),
+          const StatusBadge(label: 'Kết quả đã lưu', tone: StatusTone.neutral),
+          if (_assessmentCreatedAt != null)
+            Padding(
+              padding: const EdgeInsets.only(top: AppSpacing.x1),
+              child: Text(
+                'Phân tích lúc ${formatVietnamDateTime(_assessmentCreatedAt!)}',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+          if (_assessmentPeriodStart != null && _assessmentPeriodEnd != null)
+            Padding(
+              padding: const EdgeInsets.only(top: AppSpacing.x1),
+              child: Text(
+                'Kỳ đánh giá ${formatVietnamDateRange(_assessmentPeriodStart!, _assessmentPeriodEnd!)}',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+          if (_savedResultIsStale)
+            Padding(
+              padding: const EdgeInsets.only(top: AppSpacing.x1),
+              child: Text(
+                'Kết quả đã cũ, nên phân tích lại.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: AppColors.warning,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+        ],
+        const SizedBox(height: AppSpacing.x2),
         if (_analysisLoaded && _riskLevel == 'UNKNOWN')
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -757,16 +1059,44 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
           )
         else if (_analysisLoaded)
           Text(
-            'Các ngưỡng gồm nhịp tim, bước chân, calo, huyết áp, giấc ngủ và thân nhiệt. Có ${_measurementsInPeriod ?? 0} mẫu nhịp tim trong 7 ngày; tổng ${_riskAnalyzedCount ?? 0} chỉ số được đánh giá.',
+            'Trong $_analysisWindowLabel: ${_measurementCount ?? 'chưa có số liệu'} phép đo; '
+            '${_measurementsInPeriod ?? 0} mẫu nhịp tim. '
+            'Có ${_riskMetadata?.contextCounts.values.fold<int>(0, (sum, count) => sum + count) ?? 0} mục hồ sơ liên quan được xét riêng.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
         const SizedBox(height: AppSpacing.x2),
         Text(
-          _analysisLoaded
-              ? 'Đã phân tích ${_riskAnalyzedCount ?? 0} chỉ số gần nhất; ${_measurementsInPeriod ?? 0} lần đo nhịp tim trong 7 ngày.'
+          _analysisLoaded && _riskMetadata != null
+              ? 'Cửa sổ phân tích: ${formatVietnamDateRange(_riskMetadata!.periodStart, _riskMetadata!.periodEnd)}'
+              : _analysisLoaded &&
+                    _assessmentPeriodStart != null &&
+                    _assessmentPeriodEnd != null
+              ? 'Cửa sổ phân tích: ${formatVietnamDateRange(_assessmentPeriodStart!, _assessmentPeriodEnd!)}'
+              : _analysisLoaded
+              ? 'Cửa sổ phân tích: chưa rõ thời gian.'
               : 'Chạy phân tích để tải đánh giá từ dữ liệu của hồ sơ đang chọn.',
           style: Theme.of(context).textTheme.bodySmall,
         ),
+        if (_analysisLoaded && _latestTemperatureLabel != null) ...[
+          const SizedBox(height: AppSpacing.x1),
+          Text(
+            _latestTemperatureLabel!,
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          Text(
+            'Thân nhiệt được hiển thị theo số đo gần nhất trong hồ sơ.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+        if (_statisticsError != null) ...[
+          const SizedBox(height: AppSpacing.x1),
+          Text(
+            _statisticsError!,
+            style: Theme.of(
+              context,
+            ).textTheme.bodySmall?.copyWith(color: AppColors.textSecondary),
+          ),
+        ],
         if (_riskWarnings.isNotEmpty) ...[
           const SizedBox(height: AppSpacing.x2),
           for (final warning in _riskWarnings)
@@ -787,30 +1117,30 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
         ],
         if (_riskInterpretation != null) ...[
           const SizedBox(height: AppSpacing.x2),
-          const Text('Diễn giải AI:'),
+          const Text('Diễn giải từ trợ lý AI:'),
           const SizedBox(height: AppSpacing.x1),
           _MarkdownMessage(
             _assistantDisplayText(_riskInterpretation!),
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-              color: AppColors.textPrimary,
-            ),
-          ),
-        ] else if (_riskGeneratedBy == 'RULE_ONLY') ...[
-          const SizedBox(height: AppSpacing.x2),
-          Text(
-            'Kết quả này chỉ dựa trên các quy tắc sàng lọc.',
-            style: Theme.of(context).textTheme.bodySmall,
+            style: Theme.of(
+              context,
+            ).textTheme.bodySmall?.copyWith(color: AppColors.textPrimary),
           ),
         ],
         if (_analysisError != null) ...[
           const SizedBox(height: AppSpacing.x2),
           ErrorState(message: _analysisError!),
         ],
-        const SizedBox(height: AppSpacing.x2),
-        Text(
-          'Đây là sàng lọc theo ngưỡng quy tắc đơn giản, không phải chẩn đoán y khoa.',
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
+        if (_riskGeneratedBy != 'RULE_ONLY' ||
+            !(_riskRecommendation?.contains('không thay thế chẩn đoán') ??
+                false)) ...[
+          const SizedBox(height: AppSpacing.x2),
+          Text(
+            _riskGeneratedBy == 'RULE_AND_AI'
+                ? 'Diễn giải chỉ mang tính tham khảo, không phải chẩn đoán y khoa.'
+                : 'Kết quả chỉ dựa trên quy tắc sàng lọc, không phải chẩn đoán y khoa.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
       ],
     ),
   );
@@ -826,7 +1156,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
     final detail = _analysisLoaded
         ? [
             if (_peakHeartRate != null)
-              'Nhịp tim cao nhất trong 7 ngày: $_peakHeartRate bpm${_peakHeartRateAt == null ? '' : ' lúc ${_timeLabel(_peakHeartRateAt!)}'}.',
+              '${_heartRateIsPeriodPeak && _statisticsError == null ? 'Nhịp tim cao nhất trong kỳ đánh giá' : 'Nhịp tim gần nhất'}: $_peakHeartRate bpm${_peakHeartRateAt == null ? '' : ' lúc ${_timeLabel(_peakHeartRateAt!)}'}.',
             _riskRecommendation ?? 'Chưa có đề xuất bổ sung từ hệ thống.',
           ].join(' ')
         : 'Chọn “Phân tích” để yêu cầu backend đánh giá hồ sơ này.';
@@ -836,8 +1166,12 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const SectionHeader(title: 'Cảnh báo từ hệ thống'),
-          const SizedBox(height: AppSpacing.x3),
+          SectionHeader(
+            title: _riskWarnings.length > 1
+                ? 'Cảnh báo ưu tiên (1/${_riskWarnings.length})'
+                : 'Cảnh báo từ hệ thống',
+          ),
+          const SizedBox(height: AppSpacing.x2),
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -858,6 +1192,13 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(title, style: Theme.of(context).textTheme.titleMedium),
+                    if (_riskWarnings.length > 1) ...[
+                      const SizedBox(height: AppSpacing.x1),
+                      Text(
+                        'Còn ${_riskWarnings.length - 1} cảnh báo khác trong danh sách ở phần tổng quan.',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
                     const SizedBox(height: AppSpacing.x1),
                     Text(detail, style: Theme.of(context).textTheme.bodySmall),
                   ],
@@ -1030,6 +1371,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
           ],
         ),
       ),
+      _messageComposer(),
     ],
   );
 
@@ -1103,7 +1445,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
 
   Widget _messageComposer() => Container(
     padding: const EdgeInsets.symmetric(
-      horizontal: AppSpacing.x3,
+      horizontal: AppSpacing.x4,
       vertical: AppSpacing.x2,
     ),
     decoration: const BoxDecoration(
@@ -1189,10 +1531,7 @@ class _MarkdownMessage extends StatelessWidget {
     void flushParagraph() {
       if (paragraph.isEmpty) return;
       blocks.add(
-        Text.rich(
-          _inlineSpan(paragraph.join(' '), style),
-          style: style,
-        ),
+        Text.rich(_inlineSpan(paragraph.join(' '), style), style: style),
       );
       paragraph.clear();
     }
@@ -1207,8 +1546,8 @@ class _MarkdownMessage extends StatelessWidget {
       if (heading != null) {
         flushParagraph();
         final headingStyle = style?.copyWith(
-          fontSize: (style?.fontSize ?? 14) +
-              (heading.group(1)!.length == 1 ? 3 : 1),
+          fontSize:
+              (style?.fontSize ?? 14) + (heading.group(1)!.length == 1 ? 3 : 1),
           fontWeight: FontWeight.w700,
         );
         blocks.add(

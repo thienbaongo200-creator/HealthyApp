@@ -7,17 +7,12 @@ class ErrorMapper {
   static String toUserMessage(String? rawMessage) {
     var message = rawMessage?.trim() ?? '';
     if (message.isEmpty) return _fallback;
-
     message = message
         .replaceFirst(RegExp(r'^(Exception|ApiException|Bad state):\s*'), '')
         .trim();
     if (message.isEmpty) return _fallback;
-
     final normalized = message.toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
-
-    // Preserve already localized server/UI messages.
     if (_containsVietnamese(message)) return message;
-
     if (normalized.contains('this field is required') ||
         normalized.contains('is required') ||
         normalized.contains('are required')) {
@@ -25,7 +20,7 @@ class ErrorMapper {
     }
     if (normalized.contains('may not be blank') ||
         normalized.contains('may not be empty')) {
-      return 'Không được để trống trường này.';
+      return 'Trường này không được để trống.';
     }
     if (normalized.contains('valid email') ||
         normalized.contains('email address is invalid')) {
@@ -82,14 +77,12 @@ class ErrorMapper {
     }
     if (normalized.contains('invalid') ||
         normalized.contains('must be') ||
-        normalized.contains('expected')) {
+        RegExp(r'\bexpected\b').hasMatch(normalized)) {
       return 'Dữ liệu không hợp lệ. Vui lòng kiểm tra lại.';
     }
-
     return _fallback;
   }
 
   static bool _containsVietnamese(String value) =>
-      RegExp(r'[ăâđêôơưáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ]', caseSensitive: false)
-          .hasMatch(value);
+      RegExp(r'[À-ỹ]').hasMatch(value);
 }

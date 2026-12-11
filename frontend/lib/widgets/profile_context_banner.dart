@@ -23,9 +23,9 @@ class ProfileContextBanner extends StatelessWidget {
       'CAREGIVER' => 'Xem chỉ số & Kết quả sàng lọc',
       'MEMBER' =>
         shareLevel == 'VIEW_AND_LOG'
-            ? 'Xem và ghi nhật ký theo quyền Owner cấp'
-            : 'Chỉ xem dữ liệu được Owner chia sẻ',
-      _ => 'Chỉ xem dữ liệu được Owner chia sẻ',
+            ? 'Xem và ghi nhật ký theo quyền chủ hồ sơ cấp'
+            : 'Chỉ xem dữ liệu được chủ hồ sơ chia sẻ',
+      _ => 'Chỉ xem dữ liệu được chủ hồ sơ chia sẻ',
     };
     return Container(
       width: double.infinity,
