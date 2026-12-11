@@ -36,6 +36,7 @@ class HealthMeasurementFieldsSerializer(serializers.ModelSerializer):
             "value",
             "value_secondary",
             "unit",
+            "note",
             "measured_at",
             "start_time",
             "end_time",
@@ -107,9 +108,10 @@ class HealthMeasurementFieldsSerializer(serializers.ModelSerializer):
                     f"{value_range[0]} đến {value_range[1]}."
                 )
 
-            if measurement_type in {"STEPS", "CALORIES"}:
+            if measurement_type == "STEPS":
                 if value != value.to_integral_value():
                     errors["value"] = f"Giá trị {measurement_type} phải là số nguyên."
+            if measurement_type in {"STEPS", "CALORIES"}:
                 if start_time is None or end_time is None:
                     errors["start_time"] = (
                         "Vui lòng nhập thời điểm bắt đầu và kết thúc cho chỉ số tích lũy."

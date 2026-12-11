@@ -27,6 +27,7 @@ class HealthMeasurement(models.Model):
     value = models.DecimalField(max_digits=10, decimal_places=2)
     value_secondary = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     unit = models.CharField(max_length=50)
+    note = models.CharField(max_length=200, blank=True, default="")
     measured_at = models.DateTimeField()
     start_time = models.DateTimeField(null=True, blank=True)
     end_time = models.DateTimeField(null=True, blank=True)

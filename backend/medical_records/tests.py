@@ -151,6 +151,31 @@ class MedicalRecordApiTests(TestCase):
         self.client = APIClient()
         self.client.force_authenticate(user=self.account)
 
+    def test_measurement_note_is_saved_and_returned_by_api(self):
+        note = "Đo sau khi đi bộ"
+        create_response = self.client.post(
+            "/api/health-measurements/",
+            {
+                "profile_id": str(self.profile.pk),
+                "measurement_type": "HEART_RATE",
+                "value": "88",
+                "unit": "bpm",
+                "note": note,
+                "measured_at": "2026-11-22T05:00:00Z",
+            },
+            format="json",
+        )
+
+        self.assertEqual(create_response.status_code, 201, create_response.data)
+        self.assertEqual(create_response.data["note"], note)
+
+        list_response = self.client.get(
+            "/api/health-measurements/",
+            {"profile_id": str(self.profile.pk)},
+        )
+        self.assertEqual(list_response.status_code, 200)
+        self.assertEqual(list_response.data["results"][0]["note"], note)
+
     def test_caregiver_can_post_measurement_only_with_view_and_log_share(self):
         owner = Account.objects.create_user(
             email=f"measurement-owner-{uuid.uuid4().hex}@example.com",
