@@ -262,6 +262,11 @@ class ForgotPasswordView(APIView):
         account = get_user_model().objects.filter(email__iexact=email, is_active=True).first()
         if account:
             code = f"{secrets.randbelow(1_000_000):06d}"
+            if settings.DEBUG:
+                print(
+                    f"[DEV PASSWORD RESET OTP] email={account.email} otp={code}",
+                    flush=True,
+                )
             PasswordResetCode.objects.filter(account=account).delete()
             reset = PasswordResetCode.objects.create(
                 account=account,
@@ -271,7 +276,8 @@ class ForgotPasswordView(APIView):
             try:
                 sent = send_mail(
                     "Mã đặt lại mật khẩu HealthyApp",
-                    f"Mã đặt lại mật khẩu của bạn là {code}. Mã hết hạn sau 15 phút.",
+                    f"Mã OTP đặt lại mật khẩu HealthyApp:\n{code}\n\n"
+                    "Mã có hiệu lực trong 15 phút.",
                     settings.DEFAULT_FROM_EMAIL,
                     [account.email],
                     fail_silently=False,
