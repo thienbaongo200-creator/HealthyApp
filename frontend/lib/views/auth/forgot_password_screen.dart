@@ -167,6 +167,13 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
                     },
                   ),
                   if (_codeRequested) ...[
+                    const SizedBox(height: AppSpacing.x2),
+                    Text(
+                      'Kiểm tra hộp thư của email đã nhập, bao gồm cả Spam/Junk. '
+                      'Khi chạy local với console email backend, xem mã OTP '
+                      'trong terminal Django.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
                     const SizedBox(height: AppSpacing.x3),
                     Text(
                       'Mã OTP',
