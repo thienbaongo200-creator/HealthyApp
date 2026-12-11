@@ -20,19 +20,44 @@ class ApiException implements Exception {
 
 class BatchSyncResult {
   const BatchSyncResult({
-    required this.acknowledgedKeys,
+    required this.createdKeys,
+    required this.duplicateKeys,
     required this.rejectedKeys,
     required this.retryKeys,
+    required this.errorsByKey,
   });
 
-  /// Keys that can be removed from the local queue: created or already present.
-  final Set<String> acknowledgedKeys;
+  final Set<String> createdKeys;
+  final Set<String> duplicateKeys;
+  Set<String> get acknowledgedKeys => {...createdKeys, ...duplicateKeys};
 
   /// Terminal validation failures; log/report these, then remove from the queue.
   final Set<String> rejectedKeys;
 
   /// Temporary server/database failures; keep these queued for a later retry.
   final Set<String> retryKeys;
+  final Map<String, String> errorsByKey;
+
+  int get rejectedCount => rejectedKeys.length;
+  int get retryCount => retryKeys.length;
+}
+
+class BatchQueueSyncSummary {
+  const BatchQueueSyncSummary({
+    this.reset = 0,
+    this.attempted = 0,
+    this.created = 0,
+    this.duplicates = 0,
+    this.rejected = 0,
+    this.retryPending = 0,
+  });
+
+  final int reset;
+  final int attempted;
+  final int created;
+  final int duplicates;
+  final int rejected;
+  final int retryPending;
 }
 
 class ApiService {
@@ -94,11 +119,7 @@ class ApiService {
       }
 
       final fieldErrors = <String, String>{};
-      for (final field in [
-        'email',
-        'password',
-        'password_confirm',
-      ]) {
+      for (final field in ['email', 'password', 'password_confirm']) {
         final value = data[field];
         if (value is String && value.isNotEmpty) {
           fieldErrors[field] = ErrorMapper.toUserMessage(value);
@@ -389,19 +410,25 @@ class ApiService {
         final rawResults = payload is Map<String, dynamic>
             ? payload['results']
             : null;
-        final acknowledged = <String>{};
+        final created = <String>{};
+        final duplicates = <String>{};
         final rejected = <String>{};
         final retry = <String>{};
+        final errorsByKey = <String, String>{};
 
         if (rawResults is List) {
           for (final raw in rawResults) {
             if (raw is! Map<String, dynamic>) continue;
             final key = raw['idempotency_key']?.toString();
             if (key == null || key.isEmpty) continue;
+            final rawErrors = raw['errors'];
+            if (rawErrors != null) errorsByKey[key] = jsonEncode(rawErrors);
             switch (raw['status']) {
               case 'ĐÃ_TẠO':
+                created.add(key);
+                break;
               case 'TRÙNG_LẶP':
-                acknowledged.add(key);
+                duplicates.add(key);
                 break;
               case 'BỊ_TỪ_CHỐI':
                 rejected.add(key);
@@ -419,14 +446,14 @@ class ApiService {
           }
         } else if (response.statusCode == 201) {
           // Compatibility with older servers that returned no per-item results.
-          acknowledged.addAll(
+          created.addAll(
             measurements
                 .map((item) => item['idempotency_key']?.toString())
                 .whereType<String>(),
           );
         }
 
-        final knownKeys = {...acknowledged, ...rejected, ...retry};
+        final knownKeys = {...created, ...duplicates, ...rejected, ...retry};
         for (final measurement in measurements) {
           final key = measurement['idempotency_key']?.toString();
           if (key != null && key.isNotEmpty && !knownKeys.contains(key)) {
@@ -434,9 +461,27 @@ class ApiService {
           }
         }
         return BatchSyncResult(
-          acknowledgedKeys: acknowledged,
+          createdKeys: created,
+          duplicateKeys: duplicates,
           rejectedKeys: rejected,
           retryKeys: retry,
+          errorsByKey: errorsByKey,
+        );
+      }
+      if (response.statusCode == 400 || response.statusCode == 403) {
+        final body = utf8.decode(response.bodyBytes, allowMalformed: true);
+        final message = body.isEmpty ? 'HTTP ${response.statusCode}' : body;
+        final keys = measurements
+            .map((item) => item['idempotency_key']?.toString())
+            .whereType<String>()
+            .where((key) => key.isNotEmpty)
+            .toSet();
+        return BatchSyncResult(
+          createdKeys: const {},
+          duplicateKeys: const {},
+          rejectedKeys: keys,
+          retryKeys: const {},
+          errorsByKey: {for (final key in keys) key: message},
         );
       }
       developer.log(
@@ -625,7 +670,10 @@ class ApiService {
     if (response.statusCode != 201) {
       throw ApiException(
         response.statusCode,
-        _responseMessage(response.body, 'Kh\u00f4ng th\u1ec3 t\u1ea1o h\u1ed9 gia \u0111\u00ecnh.'),
+        _responseMessage(
+          response.body,
+          'Kh\u00f4ng th\u1ec3 t\u1ea1o h\u1ed9 gia \u0111\u00ecnh.',
+        ),
       );
     }
     final payload = jsonDecode(utf8.decode(response.bodyBytes));
@@ -646,7 +694,10 @@ class ApiService {
     if (response.statusCode != 200) {
       throw ApiException(
         response.statusCode,
-        _responseMessage(response.body, 'Không thể tải thành viên hộ gia đình.'),
+        _responseMessage(
+          response.body,
+          'Không thể tải thành viên hộ gia đình.',
+        ),
       );
     }
     final payload = jsonDecode(utf8.decode(response.bodyBytes));
@@ -998,57 +1049,6 @@ class ApiService {
     return documents.whereType<Map<String, dynamic>>().toList(growable: false);
   }
 
-  static Future<Map<String, dynamic>> uploadMedicalDocument({
-    required String profileId,
-    required String documentType,
-    required String title,
-    required String fileName,
-    required Uint8List fileBytes,
-    String description = '',
-  }) async {
-    final request =
-        http.MultipartRequest(
-            'POST',
-            Uri.parse('$baseUrl/medical-records/documents/'),
-          )
-          ..headers.addAll(await _authHeaders())
-          ..fields.addAll({
-            'profile_id': profileId,
-            'document_type': documentType,
-            'title': title,
-            'description': description,
-          })
-          ..files.add(
-            http.MultipartFile.fromBytes('file', fileBytes, filename: fileName),
-          );
-    final streamedResponse = await request.send().timeout(_loginTimeout);
-    final response = await http.Response.fromStream(streamedResponse);
-    if (response.statusCode != 201) {
-      throw ApiException(
-        response.statusCode,
-        _responseMessage(response.body, 'Không thể tải tài liệu lên.'),
-      );
-    }
-    final payload = jsonDecode(utf8.decode(response.bodyBytes));
-    if (payload is! Map<String, dynamic>) {
-      throw const FormatException(
-        'Medical document response must be an object.',
-      );
-    }
-    return payload;
-  }
-
-  static Future<Uint8List> downloadMedicalDocument(String documentId) async {
-    final response = await _httpClient.request(
-      'GET',
-      Uri.parse('$baseUrl/medical-records/documents/$documentId/download/'),
-      headers: await _authHeaders(),
-    );
-    if (response.statusCode != 200) {
-      throw ApiException(
-        response.statusCode,
-        _responseMessage(response.body, 'Không thể tải tài liệu xuống.'),
-      );
   static Future<List<Map<String, dynamic>>> _fetchProfileMedicalRecords(
     String recordType, {
     required String profileId,
@@ -1071,7 +1071,7 @@ class ApiService {
       if (response.statusCode != 200) {
         throw ApiException(
           response.statusCode,
-          'Kh\u00f4ng th??? t???i d??? li???u h??? s??.',
+          'Không thể tải dữ liệu hồ sơ.',
         );
       }
       final payload = jsonDecode(utf8.decode(response.bodyBytes));
@@ -1124,7 +1124,7 @@ class ApiService {
         response.statusCode,
         _responseMessage(
           response.body,
-          'KhÔng thá»ƒ táº¡o báº£n ghi há»“ sÆ¡.',
+          'Không thể tạo bản ghi hồ sơ.',
         ),
       );
     }
@@ -1152,7 +1152,7 @@ class ApiService {
         response.statusCode,
         _responseMessage(
           response.body,
-          'KhÔng thá»ƒ cáº­p nháº­t báº£n ghi há»“ sÆ¡.',
+          'Không thể cập nhật bản ghi hồ sơ.',
         ),
       );
     }
@@ -1175,7 +1175,7 @@ class ApiService {
     if (response.statusCode != 204) {
       throw ApiException(
         response.statusCode,
-        _responseMessage(response.body, 'KhÔng thá»ƒ xÓa báº£n ghi há»“ sÆ¡.'),
+        _responseMessage(response.body, 'Không thể xóa bản ghi hồ sơ.'),
       );
     }
   }
@@ -1230,6 +1230,99 @@ class ApiService {
   static Future<void> deleteMedication(String medicationId) =>
       _deleteProfileMedicalRecord('medications', medicationId);
 
+  static Future<List<Map<String, dynamic>>> fetchLabResults({
+    required String profileId,
+  }) => _fetchProfileMedicalRecords('lab-results', profileId: profileId);
+
+  static Future<Map<String, dynamic>> createLabResult(
+    Map<String, dynamic> labResult, {
+    required String profileId,
+  }) => _createProfileMedicalRecord(
+    'lab-results', labResult, profileId: profileId,
+  );
+
+  static Future<Map<String, dynamic>> updateLabResult(
+    String id,
+    Map<String, dynamic> labResult, {
+    required String profileId,
+  }) => _updateProfileMedicalRecord(
+    'lab-results', id, labResult, profileId: profileId,
+  );
+
+  static Future<void> deleteLabResult(String id) =>
+      _deleteProfileMedicalRecord('lab-results', id);
+
+  static Future<List<Map<String, dynamic>>> fetchMedicalHistories({
+    required String profileId,
+  }) => _fetchProfileMedicalRecords('histories', profileId: profileId);
+
+  static Future<Map<String, dynamic>> createMedicalHistory(
+    Map<String, dynamic> history, {
+    required String profileId,
+  }) => _createProfileMedicalRecord('histories', history, profileId: profileId);
+
+  static Future<Map<String, dynamic>> updateMedicalHistory(
+    String id,
+    Map<String, dynamic> history, {
+    required String profileId,
+  }) => _updateProfileMedicalRecord(
+    'histories', id, history, profileId: profileId,
+  );
+
+  static Future<void> deleteMedicalHistory(String id) =>
+      _deleteProfileMedicalRecord('histories', id);
+
+  static Future<Map<String, dynamic>> uploadMedicalDocument({
+    required String profileId,
+    required String documentType,
+    required String title,
+    required String fileName,
+    required Uint8List fileBytes,
+    String description = '',
+  }) async {
+    final request =
+        http.MultipartRequest(
+            'POST',
+            Uri.parse('$baseUrl/medical-records/documents/'),
+          )
+          ..headers.addAll(await _authHeaders())
+          ..fields.addAll({
+            'profile_id': profileId,
+            'document_type': documentType,
+            'title': title,
+            'description': description,
+          })
+          ..files.add(
+            http.MultipartFile.fromBytes('file', fileBytes, filename: fileName),
+          );
+    final streamedResponse = await request.send().timeout(_loginTimeout);
+    final response = await http.Response.fromStream(streamedResponse);
+    if (response.statusCode != 201) {
+      throw ApiException(
+        response.statusCode,
+        _responseMessage(response.body, 'Không thể tải tài liệu lên.'),
+      );
+    }
+    final payload = jsonDecode(utf8.decode(response.bodyBytes));
+    if (payload is! Map<String, dynamic>) {
+      throw const FormatException(
+        'Medical document response must be an object.',
+      );
+    }
+    return payload;
+  }
+
+  static Future<Uint8List> downloadMedicalDocument(String documentId) async {
+    final response = await _httpClient.request(
+      'GET',
+      Uri.parse('$baseUrl/medical-records/documents/$documentId/download/'),
+      headers: await _authHeaders(),
+    );
+    if (response.statusCode != 200) {
+      throw ApiException(
+        response.statusCode,
+        _responseMessage(response.body, 'Không thể tải tài liệu xuống.'),
+      );
     }
     return response.bodyBytes;
   }

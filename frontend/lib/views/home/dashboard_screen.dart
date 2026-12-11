@@ -6,8 +6,10 @@ import 'package:flutter/material.dart';
 import 'package:frontend/services/api_service.dart';
 import 'package:frontend/services/error_mapper.dart';
 import 'package:frontend/services/mock_health_data_service.dart';
+import 'package:frontend/services/risk_message_mapper.dart';
 import 'package:frontend/services/watch_service.dart';
 import 'package:frontend/services/watch_sync_config.dart';
+import 'package:frontend/theme/app_colors.dart';
 import 'package:frontend/services/wear_offline_queue.dart';
 import 'package:frontend/state/profile_selection.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -28,7 +30,11 @@ import 'medical_records_screen.dart';
 import 'settings_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key});
+  const DashboardScreen({super.key, this.loadProfiles, this.loadAIInsights});
+
+  final Future<List<Map<String, dynamic>>> Function()? loadProfiles;
+  final Future<List<Map<String, dynamic>>> Function(String profileId)?
+  loadAIInsights;
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -55,12 +61,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
   final WearOfflineQueue _wearQueue = WearOfflineQueue.instance;
   final FlutterSecureStorage _secureStorage = const FlutterSecureStorage();
   late final StreamSubscription<Map<String, dynamic>> _wearSubscription;
+  late final StreamSubscription<void> _queueSubscription;
+  int _failedMeasurementCount = 0;
+  bool _isRetryingFailed = false;
   Timer? _batchFlushTimer;
-  bool _isFlushingBatch = false;
+  Completer<void>? _flushInProgress;
   ProfileSelectionController? _profileSelection;
   String? _observedProfileId;
   int _measurementRequestId = 0;
-  final DashboardPreferenceController _dashboardPreference = DashboardPreferenceController();
+  final DashboardPreferenceController _dashboardPreference =
+      DashboardPreferenceController();
   List<Map<String, dynamic>> _measurementRecords = const [];
 
   String? get _profileId => _profileSelection?.selectedProfileId;
@@ -109,10 +119,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _latestAIInsight = null;
     });
     if (profileId != null) {
+      unawaited(_refreshFailedQueueCount());
       unawaited(_loadLatestAIInsight());
       unawaited(_refreshData());
       unawaited(_dashboardPreference.loadPreference(profileId));
     } else {
+      setState(() => _failedMeasurementCount = 0);
       _dashboardPreference.clear();
     }
   }
@@ -173,12 +185,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
         debugPrint('[Phone] Lỗi khi nhận dữ liệu từ Wear: $error');
       },
     );
+    _queueSubscription = _wearQueue.changes.listen((_) {
+      unawaited(_refreshFailedQueueCount());
+    });
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      unawaited(_loadProfilesAndRefresh().whenComplete(() {
-        if (!mounted) return;
-        unawaited(_initWatchListener());
-      }));
+      unawaited(
+        _loadProfilesAndRefresh().whenComplete(() {
+          if (!mounted) return;
+          unawaited(_initWatchListener());
+        }),
+      );
     });
   }
 
@@ -188,7 +205,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   Future<void> _loadProfilesAndRefresh() async {
     try {
-      final profiles = await ApiService.fetchProfiles();
+      final profiles =
+          await (widget.loadProfiles?.call() ?? ApiService.fetchProfiles());
       if (!mounted) return;
       final previousProfileId = _profileId;
       _profileSelection!.setProfiles(profiles);
@@ -196,8 +214,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
         await _loadLatestAIInsight();
         await _refreshData();
         final profileId = _profileId;
-        if (profileId != null) await _dashboardPreference.loadPreference(profileId);
-        else _dashboardPreference.clear();
+        if (profileId != null) {
+          await _dashboardPreference.loadPreference(profileId);
+        } else {
+          _dashboardPreference.clear();
+        }
       }
     } catch (error) {
       if (mounted) _showMessage(ErrorMapper.toUserMessage(error.toString()));
@@ -209,14 +230,56 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final profileId = _profileId;
     if (profileId == null) return;
     try {
-      final insights = await ApiService.fetchAIInsights(profileId: profileId);
+      final insights =
+          await (widget.loadAIInsights?.call(profileId) ??
+              ApiService.fetchAIInsights(profileId: profileId));
       if (!mounted || profileId != _profileId) return;
-      setState(() => _latestAIInsight = insights.firstOrNull);
+      setState(
+        () => _latestAIInsight = insights
+            .where((item) => item['profile_id']?.toString() == profileId)
+            .firstOrNull,
+      );
     } catch (error) {
       debugPrint('[Dashboard] Unable to load latest AI insight: $error');
       if (mounted && profileId == _profileId) {
         setState(() => _latestAIInsight = null);
       }
+    }
+  }
+
+  Future<void> _refreshFailedQueueCount() async {
+    final profileId = _profileId;
+    if (profileId == null) {
+      if (mounted && _failedMeasurementCount != 0) {
+        setState(() => _failedMeasurementCount = 0);
+      }
+      return;
+    }
+    final failed = await _wearQueue.failedCount(profileId: profileId);
+    if (!mounted || profileId != _profileId) return;
+    if (_failedMeasurementCount != failed) {
+      setState(() => _failedMeasurementCount = failed);
+    }
+  }
+
+  Future<void> _retryFailedMeasurements() async {
+    final profileId = _profileId;
+    if (profileId == null || _isRetryingFailed) return;
+    setState(() => _isRetryingFailed = true);
+    try {
+      final result = await _flushMeasurements(
+        profileId: profileId,
+        retryFailed: true,
+      );
+      if (!mounted || profileId != _profileId) return;
+      await _refreshFailedQueueCount();
+      _showMessage(
+        'Đặt lại ${result.reset}; gửi ${result.attempted}, tạo mới ${result.created}, '
+        'trùng ${result.duplicates}, từ chối ${result.rejected}, '
+        'còn chờ ${result.retryPending}.',
+      );
+    } finally {
+      if (mounted) setState(() => _isRetryingFailed = false);
     }
   }
 
@@ -251,7 +314,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
       },
       {
         'measurement_type': 'CALORIES',
-        'value': calories,
+        // The backend model stores DecimalField(max_digits=10, decimal_places=2).
+        'value': double.parse(calories.toStringAsFixed(2)),
         'unit': 'kcal',
         'start_time': startTime,
         'end_time': measuredAt,
@@ -321,7 +385,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     if (matches.length != 1) {
       throw FormatException(
         matches.isEmpty
-            ? 'No paired active device matches identifier "$identifier" on the selected accessible profiles.'
+            ? 'Không tìm thấy thiết bị đang hoạt động đã ghép với mã "$identifier" trong các hồ sơ được phép truy cập.'
             : 'The device identifier matches more than one accessible profile; keep it paired to one profile.',
       );
     }
@@ -374,11 +438,30 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
-  Future<void> _flushMeasurements({String? profileId}) async {
-    if (_isFlushingBatch || profileId == null) return;
-    _isFlushingBatch = true;
+  Future<BatchQueueSyncSummary> _flushMeasurements({
+    String? profileId,
+    bool retryFailed = false,
+  }) async {
+    if (profileId == null) return const BatchQueueSyncSummary();
+    while (_flushInProgress != null) {
+      await _flushInProgress!.future;
+    }
+    final flushCompleter = Completer<void>();
+    _flushInProgress = flushCompleter;
+    var reset = 0;
     final syncedProfileIds = <String>{};
+    var attempted = 0;
+    var created = 0;
+    var duplicates = 0;
+    var rejected = 0;
     try {
+      if (retryFailed) {
+        final failed = await _wearQueue.failedItems(profileId: profileId);
+        for (final item in failed) {
+          await _wearQueue.retryFailed(item.key);
+        }
+        reset = failed.length;
+      }
       while (true) {
         final ready = await _wearQueue.ready(limit: 100, profileId: profileId);
         if (ready.isEmpty) break;
@@ -390,7 +473,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           for (final item in ready) {
             await _wearQueue.markFailed(
               item.key,
-              'No paired device was recorded with this sample.',
+              'Không có thiết bị đã ghép nối được ghi nhận cùng mẫu đo này.',
             );
           }
           break;
@@ -404,32 +487,84 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       false),
             )
             .toList();
-        final payloads = batch.map((item) => item.measurement).toList();
-        await _wearQueue.markSending(batch);
+        List<Map<String, dynamic>> activeDevices;
+        try {
+          activeDevices = await ApiService.fetchDevices(
+            profileId: selectedProfileId,
+          );
+        } on ApiException catch (error) {
+          if (error.statusCode == 403 || error.statusCode == 404) {
+            for (final item in batch) {
+              await _wearQueue.markFailed(item.key, error.message);
+            }
+            rejected += batch.length;
+            continue;
+          }
+          for (final item in batch) {
+            await _wearQueue.scheduleRetry(item, error.message);
+          }
+          break;
+        } catch (error) {
+          for (final item in batch) {
+            await _wearQueue.scheduleRetry(
+              item,
+              'Device verification failed: $error',
+            );
+          }
+          break;
+        }
+        final activeDeviceIds = activeDevices
+            .where((device) => device['status'] == 'ACTIVE')
+            .map((device) => device['id']?.toString())
+            .whereType<String>()
+            .toSet();
+        final validBatch = <WearQueueItem>[];
+        for (final item in batch) {
+          final deviceId = item.measurement['device_id']?.toString();
+          if (deviceId != null && activeDeviceIds.contains(deviceId)) {
+            validBatch.add(item);
+          } else {
+            await _wearQueue.markFailed(
+              item.key,
+              'Thiết bị không còn ACTIVE hoặc không thuộc hồ sơ này.',
+            );
+            rejected++;
+          }
+        }
+        if (validBatch.isEmpty) continue;
+        final sendBatch = validBatch;
+        final payloads = sendBatch.map((item) => item.measurement).toList();
+        attempted += sendBatch.length;
+        await _wearQueue.markSending(sendBatch);
         final result = await ApiService.sendHealthMeasurements(
           payloads,
           profileId: selectedProfileId,
         );
         if (result == null) {
-          for (final item in batch) {
+          for (final item in sendBatch) {
             await _wearQueue.scheduleRetry(item, 'Network or server error');
           }
           break;
         }
         debugPrint(
           '[Dashboard] Wear batch result: '
-          'saved=${result.acknowledgedKeys.length}, '
+          'created=${result.createdKeys.length}, '
+          'duplicate=${result.duplicateKeys.length}, '
           'rejected=${result.rejectedKeys.length}, '
           'retry=${result.retryKeys.length}.',
         );
-        for (final item in batch) {
+        created += result.createdKeys.length;
+        duplicates += result.duplicateKeys.length;
+        rejected += result.rejectedKeys.length;
+        for (final item in sendBatch) {
           if (result.acknowledgedKeys.contains(item.key)) {
             await _wearQueue.markSynced(item.key);
             syncedProfileIds.add(selectedProfileId);
           } else if (result.rejectedKeys.contains(item.key)) {
             await _wearQueue.markFailed(
               item.key,
-              'Rejected by server validation',
+              result.errorsByKey[item.key] ??
+                  'Máy chủ từ chối dữ liệu theo kiểm tra hợp lệ.',
             );
           } else {
             await _wearQueue.scheduleRetry(item, 'Server requested retry');
@@ -437,9 +572,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
         }
       }
     } finally {
-      _isFlushingBatch = false;
+      _flushInProgress = null;
+      flushCompleter.complete();
       if (syncedProfileIds.contains(_profileId)) await _refreshData();
     }
+    return BatchQueueSyncSummary(
+      reset: reset,
+      attempted: attempted,
+      created: created,
+      duplicates: duplicates,
+      rejected: rejected,
+      retryPending: await _wearQueue.pendingCount(profileId: profileId),
+    );
   }
 
   @override
@@ -449,6 +593,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     _dashboardPreference.removeListener(_onDashboardPreferenceChanged);
     _batchFlushTimer?.cancel();
     _wearSubscription.cancel();
+    _queueSubscription.cancel();
     _dashboardPreference.dispose();
     super.dispose();
   }
@@ -560,101 +705,176 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   String _metricValue(String code) {
     num? value(String type) {
-      final rows = _measurementRecords.where((row) => row['measurement_type'] == type).toList()
-        ..sort((a, b) => (b['measured_at'] ?? '').toString().compareTo((a['measured_at'] ?? '').toString()));
+      final rows =
+          _measurementRecords
+              .where((row) => row['measurement_type'] == type)
+              .toList()
+            ..sort(
+              (a, b) => (b['measured_at'] ?? '').toString().compareTo(
+                (a['measured_at'] ?? '').toString(),
+              ),
+            );
       final raw = rows.isEmpty ? null : rows.first['value'];
       return raw is num ? raw : num.tryParse(raw?.toString() ?? '');
     }
+
     switch (code) {
-      case 'HEART_RATE': return _heartRate > 0 ? '$_heartRate bpm' : '—';
-      case 'BLOOD_PRESSURE': return '$_bloodPressure mmHg';
-      case 'BMI': return _bmi?.toStringAsFixed(1) ?? '—';
-      case 'TEMPERATURE': return '${value(code)?.toStringAsFixed(1) ?? '—'} °C';
-      case 'WEIGHT': return '${_weight?.toStringAsFixed(1) ?? '—'} kg';
-      case 'HEIGHT': return '${_formatHeight(_height)} cm';
-      case 'SLEEP': return '${_sleepHours?.toStringAsFixed(1) ?? '—'} giờ';
-      case 'BLOOD_GLUCOSE': return '${_glucose?.toStringAsFixed(1) ?? '—'} mg/dL';
-      case 'STEPS': return '${value(code)?.toStringAsFixed(0) ?? '—'} bước';
-      case 'CALORIES': return '${value(code)?.toStringAsFixed(0) ?? '—'} kcal';
-      default: return '—';
+      case 'HEART_RATE':
+        return _heartRate > 0 ? '$_heartRate bpm' : '—';
+      case 'BLOOD_PRESSURE':
+        return '$_bloodPressure mmHg';
+      case 'BMI':
+        return _bmi?.toStringAsFixed(1) ?? '—';
+      case 'TEMPERATURE':
+        return '${value(code)?.toStringAsFixed(1) ?? '—'} °C';
+      case 'WEIGHT':
+        return '${_weight?.toStringAsFixed(1) ?? '—'} kg';
+      case 'HEIGHT':
+        return '${_formatHeight(_height)} cm';
+      case 'SLEEP':
+        return '${_sleepHours?.toStringAsFixed(1) ?? '—'} giờ';
+      case 'BLOOD_GLUCOSE':
+        return '${_glucose?.toStringAsFixed(1) ?? '—'} mg/dL';
+      case 'STEPS':
+        return '${value(code)?.toStringAsFixed(0) ?? '—'} bước';
+      case 'CALORIES':
+        return '${value(code)?.toStringAsFixed(0) ?? '—'} kcal';
+      default:
+        return '—';
     }
   }
 
   Widget _trackedMetricsSection() {
     final preference = _dashboardPreference.preference;
     final order = preference?.metricOrder ?? DashboardPreference.defaults;
-    final selected = preference?.selectedMetrics ?? DashboardPreference.defaults;
+    final selected =
+        preference?.selectedMetrics ?? DashboardPreference.defaults;
     final metrics = order.where(selected.contains).toList();
-    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Row(children: [Expanded(child: _sectionTitle('Trạng thái sức khỏe', 'Cập nhật gần đây')),
-        IconButton(tooltip: 'Quản lý chỉ số theo dõi', onPressed: _profileId == null ? null : () async {
-          await ManageMetricsBottomSheet.show(context, _dashboardPreference, _profileId!);
-          if (mounted) setState(() {});
-        }, icon: const Icon(Icons.add_circle_outline, color: _teal))]),
-      const SizedBox(height: 12),
-      if (metrics.isEmpty)
-        _card(
-          child: const Padding(
-            padding: EdgeInsets.all(18),
-            child: Text('No metrics selected. Tap + to add metrics.'),
-          ),
-        )
-      else
-        GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          itemCount: metrics.length,
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 2,
-            crossAxisSpacing: 10,
-            mainAxisSpacing: 10,
-            mainAxisExtent: 84,
-          ),
-          itemBuilder: (context, index) {
-            final code = metrics[index];
-            final style = _metricStyle(code);
-            return Material(
-              color: Colors.white.withValues(alpha: .82),
-              borderRadius: BorderRadius.circular(16),
-              child: InkWell(
+    final textScale = MediaQuery.textScalerOf(context).scale(1);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: _sectionTitle('Trạng thái sức khỏe', 'Cập nhật gần đây'),
+            ),
+            IconButton(
+              tooltip: 'Quản lý chỉ số theo dõi',
+              onPressed: _profileId == null
+                  ? null
+                  : () async {
+                      await ManageMetricsBottomSheet.show(
+                        context,
+                        _dashboardPreference,
+                        _profileId!,
+                      );
+                      if (mounted) setState(() {});
+                    },
+              icon: const Icon(Icons.add_circle_outline, color: _teal),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (metrics.isEmpty)
+          _card(
+            child: const Padding(
+              padding: EdgeInsets.all(18),
+              child: DashboardEmptyMetricsState(),
+            ),
+          )
+        else
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            itemCount: metrics.length,
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 2,
+              crossAxisSpacing: 10,
+              mainAxisSpacing: 10,
+              mainAxisExtent: 56 + 28 * textScale,
+            ),
+            itemBuilder: (context, index) {
+              final code = metrics[index];
+              final style = _metricStyle(code);
+              return Material(
+                color: Colors.white.withValues(alpha: .82),
                 borderRadius: BorderRadius.circular(16),
-                onTap: () => _openMetric(code),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(color: style.color.withValues(alpha: .15)),
-                  ),
-                  child: _metric(
-                    icon: style.icon,
-                    color: style.color,
-                    label: MetricDefinition.byCode(code).label,
-                    value: _metricValue(code),
-                    unit: '',
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: () => _openMetric(code),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 12,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: style.color.withValues(alpha: .15),
+                      ),
+                    ),
+                    child: _metric(
+                      icon: style.icon,
+                      color: style.color,
+                      label: MetricDefinition.byCode(code).label,
+                      value: _metricValue(code),
+                      unit: '',
+                    ),
                   ),
                 ),
+              );
+            },
+          ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton.icon(
+            onPressed: () => Navigator.of(context).push<void>(
+              MaterialPageRoute<void>(
+                builder: (_) =>
+                    AllMeasurementsScreen(measurements: _measurementRecords),
               ),
-            );
-          },
+            ),
+            icon: const Icon(Icons.arrow_forward, size: 18),
+            label: const Text('Xem tất cả'),
+          ),
         ),
-      Align(alignment: Alignment.centerRight, child: TextButton.icon(
-        onPressed: () => Navigator.of(context).push<void>(MaterialPageRoute<void>(
-          builder: (_) => AllMeasurementsScreen(measurements: _measurementRecords))),
-        icon: const Icon(Icons.arrow_forward, size: 18), label: const Text('Xem tất cả'))),
-    ]);
+      ],
+    );
   }
 
   ({IconData icon, Color color}) _metricStyle(String code) => switch (code) {
-    'HEART_RATE' => (icon: Icons.favorite_rounded, color: const Color(0xFFE66B71)),
-    'BLOOD_PRESSURE' => (icon: Icons.monitor_heart_rounded, color: const Color(0xFF28A99A)),
+    'HEART_RATE' => (
+      icon: Icons.favorite_rounded,
+      color: const Color(0xFFE66B71),
+    ),
+    'BLOOD_PRESSURE' => (
+      icon: Icons.monitor_heart_rounded,
+      color: const Color(0xFF28A99A),
+    ),
     'BMI' => (icon: Icons.calculate_outlined, color: const Color(0xFF9A7BC1)),
-    'TEMPERATURE' => (icon: Icons.thermostat_rounded, color: const Color(0xFFEF8756)),
-    'WEIGHT' => (icon: Icons.monitor_weight_outlined, color: const Color(0xFF438ED8)),
+    'TEMPERATURE' => (
+      icon: Icons.thermostat_rounded,
+      color: const Color(0xFFEF8756),
+    ),
+    'WEIGHT' => (
+      icon: Icons.monitor_weight_outlined,
+      color: const Color(0xFF438ED8),
+    ),
     'HEIGHT' => (icon: Icons.height_rounded, color: const Color(0xFF7D9B68)),
     'SLEEP' => (icon: Icons.bedtime_rounded, color: const Color(0xFF8B83D7)),
-    'BLOOD_GLUCOSE' => (icon: Icons.water_drop_rounded, color: const Color(0xFF52A8D5)),
-    'STEPS' => (icon: Icons.directions_walk_rounded, color: const Color(0xFFE9A340)),
-    'CALORIES' => (icon: Icons.local_fire_department_rounded, color: const Color(0xFFE57C4D)),
+    'BLOOD_GLUCOSE' => (
+      icon: Icons.water_drop_rounded,
+      color: const Color(0xFF52A8D5),
+    ),
+    'STEPS' => (
+      icon: Icons.directions_walk_rounded,
+      color: const Color(0xFFE9A340),
+    ),
+    'CALORIES' => (
+      icon: Icons.local_fire_department_rounded,
+      color: const Color(0xFFE57C4D),
+    ),
     _ => (icon: Icons.health_and_safety_outlined, color: _teal),
   };
 
@@ -834,50 +1054,79 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 const SizedBox(height: 18),
                 Row(
                   children: [
-                    InkWell(
-                      borderRadius: BorderRadius.circular(24),
-                      onTap: _selectMember,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 13,
-                          vertical: 9,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(24),
-                          border: Border.all(color: const Color(0xFFE7EFED)),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(
-                              Icons.person_outline,
-                              size: 18,
-                              color: _teal,
-                            ),
-                            const SizedBox(width: 7),
-                            Text(
-                              'Đang xem: $_member',
-                              style: const TextStyle(
-                                color: _ink,
-                                fontWeight: FontWeight.w600,
-                                fontSize: 13,
+                    Expanded(
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(24),
+                        onTap: _selectMember,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 13,
+                            vertical: 9,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: BorderRadius.circular(24),
+                            border: Border.all(color: const Color(0xFFE7EFED)),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.person_outline,
+                                size: 18,
+                                color: _teal,
                               ),
-                            ),
-                            const SizedBox(width: 4),
-                            const Icon(
-                              Icons.keyboard_arrow_down,
-                              size: 18,
-                              color: _ink,
-                            ),
-                          ],
+                              const SizedBox(width: 7),
+                              Expanded(
+                                child: Text(
+                                  'Đang xem: $_member',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: _ink,
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              const Icon(
+                                Icons.keyboard_arrow_down,
+                                size: 18,
+                                color: _ink,
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                    const Spacer(),
+                    const SizedBox(width: 8),
                     _connectionPill(),
                   ],
                 ),
+                if (_failedMeasurementCount > 0) ...[
+                  const SizedBox(height: 10),
+                  _card(
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '$_failedMeasurementCount bản ghi cần xử lý',
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: _isRetryingFailed
+                              ? null
+                              : _retryFailedMeasurements,
+                          icon: const Icon(Icons.replay_rounded),
+                          label: Text(
+                            _isRetryingFailed ? 'Đang thử...' : 'Thử lại',
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 if (_profileSummary case final summary?) ...[
                   const SizedBox(height: 8),
                   Text(
@@ -1002,9 +1251,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                   ),
                                   if (_latestAIInsight?['risk_level'] is String)
                                     Text(
-                                      _latestAIInsight!['risk_level'] as String,
-                                      style: const TextStyle(
-                                        color: _teal,
+                                      switch (_latestAIInsight!['risk_level']) {
+                                        'HIGH' => 'Cao',
+                                        'MEDIUM' => 'Trung bình',
+                                        'LOW' => 'Thấp',
+                                        _ => 'Chưa đủ dữ liệu',
+                                      },
+                                      style: TextStyle(
+                                        color:
+                                            switch (_latestAIInsight!['risk_level']) {
+                                              'HIGH' => AppColors.danger,
+                                              'MEDIUM' => AppColors.warning,
+                                              _ => AppColors.success,
+                                            },
                                         fontWeight: FontWeight.w700,
                                         fontSize: 11,
                                       ),
@@ -1013,8 +1272,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                               ),
                               const SizedBox(height: 5),
                               Text(
-                                _latestAIInsight?['summary']?.toString() ??
-                                    'Chưa có nhận định được lưu. Chạm để mở phân tích AI.',
+                                RiskMessageMapper.summaryToUserMessage(
+                                  _latestAIInsight?['summary']?.toString(),
+                                ),
                                 maxLines: 3,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
@@ -1129,18 +1389,26 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   Widget _sectionTitle(String title, String trailing) => Row(
     children: [
-      Text(
-        title,
-        style: const TextStyle(
-          fontSize: 17,
-          color: _ink,
-          fontWeight: FontWeight.w700,
+      Expanded(
+        child: Text(
+          title,
+          softWrap: true,
+          style: const TextStyle(
+            fontSize: 17,
+            color: _ink,
+            fontWeight: FontWeight.w700,
+          ),
         ),
       ),
-      const Spacer(),
-      Text(
-        trailing,
-        style: const TextStyle(fontSize: 11, color: Color(0xFF899592)),
+      const SizedBox(width: 8),
+      Flexible(
+        child: Text(
+          trailing,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.end,
+          style: const TextStyle(fontSize: 11, color: Color(0xFF899592)),
+        ),
       ),
     ],
   );
@@ -1266,7 +1534,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
             wearConnectedDeviceId: _wearConnectedDeviceId,
             profileId: _profileId,
             member: _member,
-            onSync: (profileId) => _flushMeasurements(profileId: profileId),
+            onSync: (profileId, {required retryFailed}) => _flushMeasurements(
+              profileId: profileId,
+              retryFailed: retryFailed,
+            ),
           ),
         },
       ),
@@ -1284,6 +1555,17 @@ class _HeartRateChart extends StatelessWidget {
     painter: _HeartRatePainter(values),
     child: const SizedBox.expand(),
   );
+}
+
+const dashboardEmptyMetricsMessage =
+    'Chưa chọn chỉ số nào. Nhấn + để thêm chỉ số.';
+
+class DashboardEmptyMetricsState extends StatelessWidget {
+  const DashboardEmptyMetricsState({super.key});
+
+  @override
+  Widget build(BuildContext context) =>
+      const Text(dashboardEmptyMetricsMessage);
 }
 
 class _HeartRatePainter extends CustomPainter {

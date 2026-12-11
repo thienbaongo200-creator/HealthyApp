@@ -11,6 +11,7 @@ class WearQueueItem {
     required this.status,
     required this.attempts,
     required this.nextAttemptAt,
+    required this.lastError,
   });
 
   final String profileId;
@@ -18,6 +19,7 @@ class WearQueueItem {
   final String status;
   final int attempts;
   final DateTime? nextAttemptAt;
+  final String? lastError;
 
   String get key => measurement['idempotency_key'].toString();
 }
@@ -229,5 +231,6 @@ class WearOfflineQueue {
     nextAttemptAt: row['next_attempt_at'] == null
         ? null
         : DateTime.tryParse(row['next_attempt_at']! as String),
+    lastError: row['last_error'] as String?,
   );
 }

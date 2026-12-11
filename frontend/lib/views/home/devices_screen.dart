@@ -28,7 +28,10 @@ class DevicesScreen extends StatefulWidget {
   final bool isWatchConnected;
   final String? wearConnectedProfileId;
   final String? wearConnectedDeviceId;
-  final Future<void> Function(String profileId) onSync;
+  final Future<BatchQueueSyncSummary> Function(
+    String profileId, {
+    required bool retryFailed,
+  }) onSync;
   final String? profileId;
   final String member;
 
@@ -48,6 +51,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
   String? _wearEventDeviceId;
   int _pendingMeasurements = 0;
   int _failedMeasurements = 0;
+  List<String> _failedReasons = const [];
   String? _profileId;
   int _deviceRequestId = 0;
   ProfileSelectionController? _profileSelection;
@@ -211,16 +215,25 @@ class _DevicesScreenState extends State<DevicesScreen> {
         setState(() {
           _pendingMeasurements = 0;
           _failedMeasurements = 0;
+          _failedReasons = const [];
         });
       }
       return;
     }
     final pending = await _wearQueue.pendingCount(profileId: profileId);
-    final failed = await _wearQueue.failedCount(profileId: profileId);
+    final failedItems = await _wearQueue.failedItems(profileId: profileId);
+    final failed = failedItems.length;
     if (!mounted || profileId != _profileId) return;
     setState(() {
       _pendingMeasurements = pending;
       _failedMeasurements = failed;
+      _failedReasons = failedItems
+          .map((item) => item.lastError)
+          .whereType<String>()
+          .where((error) => error.isNotEmpty)
+          .toSet()
+          .take(3)
+          .toList(growable: false);
     });
   }
 
@@ -237,12 +250,10 @@ class _DevicesScreenState extends State<DevicesScreen> {
 
     setState(() => _isSyncing = true);
     try {
-      await widget.onSync(profileId);
+      final result = await widget.onSync(profileId, retryFailed: false);
       await _refreshQueueCounts();
       if (mounted) {
-        _showMessage(
-          'Đã chạy đồng bộ. Dữ liệu chưa gửi được sẽ được giữ để thử lại.',
-        );
+        _showMessage(_summaryMessage(result));
       }
     } finally {
       if (mounted) setState(() => _isSyncing = false);
@@ -254,19 +265,20 @@ class _DevicesScreenState extends State<DevicesScreen> {
     if (profileId == null || _isSyncing) return;
     setState(() => _isSyncing = true);
     try {
-      final failed = await _wearQueue.failedItems(profileId: profileId);
-      for (final item in failed) {
-        await _wearQueue.retryFailed(item.key);
-      }
-      await widget.onSync(profileId);
+      final result = await widget.onSync(profileId, retryFailed: true);
       await _refreshQueueCounts();
-      if (mounted) _showMessage('Đã đưa bản ghi lỗi vào hàng đợi thử lại.');
+      if (mounted) _showMessage(_summaryMessage(result));
     } catch (error) {
       if (mounted) _showMessage('Không thể thử lại dữ liệu: $error');
     } finally {
       if (mounted) setState(() => _isSyncing = false);
     }
   }
+
+  String _summaryMessage(BatchQueueSyncSummary result) =>
+      'Đã đặt lại ${result.reset}; gửi ${result.attempted}, lưu mới ${result.created}, '
+      'trùng ${result.duplicates}, từ chối ${result.rejected}, '
+      'còn chờ ${result.retryPending}.';
 
   void _showMessage(String message) {
     ScaffoldMessenger.of(context)
@@ -539,6 +551,18 @@ class _DevicesScreenState extends State<DevicesScreen> {
                           icon: const Icon(Icons.replay_rounded),
                           label: Text('Thử lại $_failedMeasurements bản ghi lỗi'),
                         ),
+                        if (_failedReasons.isNotEmpty) ...[
+                          const SizedBox(height: AppSpacing.x1),
+                          ..._failedReasons.map(
+                            (reason) => Padding(
+                              padding: const EdgeInsets.only(bottom: 4),
+                              child: Text(
+                                reason,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ),
+                          ),
+                        ],
                       ],
                     ],
                   ),
