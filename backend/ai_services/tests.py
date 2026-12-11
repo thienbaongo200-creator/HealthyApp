@@ -1,8 +1,9 @@
 import json
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 from django.core.cache import cache
 from django.urls import reverse
@@ -99,7 +100,11 @@ class LocalRuleProviderTests(TestCase):
             "XU HƯỚNG:\n"
             "- Chưa đủ dữ liệu để so sánh xu hướng.\n"
             "KHUYẾN NGHỊ:\n"
-            "- Tiếp tục ghi nhận chỉ số."
+            "- Tiếp tục ghi nhận chỉ số.\n"
+            "MEASUREMENT_RECORDS_V1:\n"
+            "CURRENT_DATETIME_VN: 2026-11-28T10:00:00+07:00\n"
+            "HEALTH_MEASUREMENT_JSON:{\"measurement_type\":\"HEART_RATE\",\"value\":\"82.00\",\"value_secondary\":null,\"unit\":\"bpm\",\"measured_at\":\"2026-11-28T09:30:00+07:00\"}\n"
+            "HEALTH_MEASUREMENT_JSON:{\"measurement_type\":\"BLOOD_PRESSURE\",\"value\":\"120.00\",\"value_secondary\":\"80.00\",\"unit\":\"mmHg\",\"measured_at\":\"2026-11-28T09:00:00+07:00\"}"
         )
 
     def test_detects_requested_health_intents(self):
@@ -107,6 +112,12 @@ class LocalRuleProviderTests(TestCase):
             "Nhịp tim của tôi": "HEART_RATE",
             "Huyết áp tuần này": "BLOOD_PRESSURE",
             "Tôi ngủ thế nào": "SLEEP",
+            "Thân nhiệt gần nhất": "TEMPERATURE",
+            "Nhiệt độ 37 °C": "TEMPERATURE",
+            "I have a fever": "TEMPERATURE",
+            "Đường huyết hôm nay": "BLOOD_GLUCOSE",
+            "Cân nặng gần nhất": "WEIGHT",
+            "Chiều cao hôm nay": "HEIGHT",
             "Số bước chân": "STEP_COUNT",
             "Lượng calo": "CALORIES",
             "BMI": "BMI",
@@ -119,19 +130,75 @@ class LocalRuleProviderTests(TestCase):
             with self.subTest(question=question):
                 self.assertEqual(detect_intent(question), expected)
 
+    def test_temperature_answers_use_recorded_context_without_screening_threshold(self):
+        for value in ("37.0", "38.2"):
+            with self.subTest(value=value):
+                context = (
+                    self.context
+                    + "\nHEALTH_MEASUREMENT_JSON:{"
+                    + f"\"measurement_type\":\"TEMPERATURE\",\"value\":\"{value}\","
+                    + "\"value_secondary\":null,\"unit\":\"C\","
+                    + "\"measured_at\":\"2026-11-28T09:30:00+07:00\"}"
+                )
+                answer = self.provider.generate_reply(
+                    message="Thân nhiệt gần nhất là bao nhiêu?",
+                    context=context,
+                )
+                expected_value = value.rstrip("0").rstrip(".").replace(".", ",")
+                self.assertIn(expected_value, answer)
+                self.assertIn("°C", answer)
+                self.assertIn("28/11/2026 09:30", answer)
+                self.assertNotIn("TEMPERATURE", answer)
+                self.assertNotIn("2026-11-28T", answer)
+                self.assertIn("tham khảo", answer)
+                self.assertNotIn("37,8 °C", answer)
+                self.assertNotIn("R07", answer)
+                self.assertIn("không thay thế chẩn đoán", answer)
+
+    def test_temperature_without_record_does_not_echo_user_supplied_value(self):
+        answer = self.provider.generate_reply(
+            message="Tôi vừa đo 38,2 °C, hồ sơ có ghi nhận không?",
+            context=self.context,
+        )
+        self.assertIn("Chưa có dữ liệu thân nhiệt", answer)
+        self.assertIn("Chưa có dữ liệu thân nhiệt", answer)
+        self.assertNotIn("38,2 °C", answer)
+
+    def test_screening_related_questions_redirect_to_risk_tab(self):
+        questions = (
+            "Kết quả xét nghiệm của tôi thế nào?",
+            "Tôi có dị ứng gì trong hồ sơ?",
+            "Bệnh nền nào đang được ghi nhận?",
+            "Giải thích cảnh báo R08–R10",
+            "Tôi đang dùng thuốc có tương tác gì không?",
+        )
+        for question in questions:
+            with self.subTest(question=question):
+                answer = self.provider.generate_reply(
+                    message=question,
+                    context=self.context,
+                )
+                self.assertIn("tab Đánh giá nguy cơ", answer)
+                self.assertIn("không phải chẩn đoán", answer)
+                self.assertNotIn("ngoài phạm vi", answer)
+                if "thuốc" in question:
+                    self.assertIn("Không tự ý", answer)
+                else:
+                    self.assertIn("R08–R10", answer)
+
     def test_metric_answers_use_context_and_general_answer_summarizes(self):
         answer = self.provider.generate_reply(
             message="Nhịp tim của tôi tuần này thế nào?",
             context=self.context,
         )
-        self.assertIn("HEART_RATE:", answer)
+        self.assertIn("Nhịp tim tuần này", answer)
         self.assertIn("82 bpm", answer)
 
         answer = self.provider.generate_reply(
             message="Tình trạng sức khỏe của tôi hiện nay thế nào?",
             context=self.context,
         )
-        self.assertIn("BLOOD_PRESSURE:", answer)
+        self.assertIn("Huyết áp:", answer)
         self.assertIn("Điểm cần theo dõi:", answer)
         self.assertIn("Khuyến nghị:", answer)
 
@@ -169,7 +236,7 @@ class LocalRuleProviderTests(TestCase):
             message="Tại sao?",
             context=f"{context}\n\n{build_conversation_context(messages)}",
         )
-        self.assertIn("HEART_RATE:", why)
+        self.assertIn("Nhịp tim gần nhất", why)
         self.assertIn("Điểm cần theo dõi:", why)
         messages.extend([
             SimpleNamespace(role="USER", content="Tại sao?"),
@@ -264,6 +331,231 @@ class LocalRuleProviderTests(TestCase):
         ))
 
 
+class TemporalMetricResponseTests(TestCase):
+    def setUp(self):
+        self.account = Account.objects.create_user(
+            email=f"temporal-{uuid.uuid4().hex}@example.com",
+            password="test-password-123",
+        )
+        self.profile = PersonProfile.objects.create(
+            account=self.account,
+            profile_type="SELF",
+            full_name="Temporal Test Profile",
+        )
+        self.zone = ZoneInfo("Asia/Ho_Chi_Minh")
+        self.now = datetime(2026, 12, 10, 12, 0, tzinfo=self.zone)
+        self.metrics = (
+            ("TEMPERATURE", "Thân nhiệt", "Thân nhiệt hôm nay bao nhiêu?", "38.2", "C", "TEMPERATURE"),
+            ("HEART_RATE", "Nhịp tim", "Nhịp tim hôm nay thế nào?", "125", "bpm", "HEART_RATE"),
+            ("STEPS", "Số bước chân", "Số bước chân hôm nay là bao nhiêu?", "4500", "bước", "STEPS"),
+        )
+
+    def _answer(self, metric_type, value, unit, measured_at, question, now=None):
+        HealthMeasurement.objects.create(
+            profile=self.profile,
+            measurement_type=metric_type,
+            value=value,
+            unit=unit,
+            measured_at=measured_at,
+            source="MANUAL",
+        )
+        context = build_health_context(self.profile, now=now or self.now)
+        return LocalRuleProvider().generate_reply(message=question, context=context)
+
+    def test_today_measurements_return_vietnamese_metric_and_time(self):
+        for metric_type, label, question, value, unit, internal_code in self.metrics:
+            with self.subTest(metric_type=metric_type):
+                HealthMeasurement.objects.filter(profile=self.profile).delete()
+                answer = self._answer(
+                    metric_type,
+                    value,
+                    unit,
+                    self.now - timedelta(minutes=90),
+                    question,
+                )
+                self.assertIn(f"{label} hôm nay", answer)
+                self.assertIn("10:30", answer)
+                self.assertNotIn(internal_code, answer)
+                self.assertNotIn("2026-12-10T", answer)
+                self.assertEqual(answer.count("Thông tin chỉ mang tính tham khảo"), 1)
+
+    def test_all_ten_metric_intents_use_the_same_safe_today_templates(self):
+        cases = (
+            ("BLOOD_PRESSURE", "Huyết áp", "Huyết áp hôm nay", "120", "mmHg", 80),
+            ("HEART_RATE", "Nhịp tim", "Nhịp tim hôm nay", "74", "bpm", None),
+            ("BLOOD_GLUCOSE", "Đường huyết", "Đường huyết hôm nay", "5.4", "mmol/L", None),
+            ("BMI", "BMI", "BMI hôm nay", "23.4", "kg/m²", None),
+            ("STEPS", "Số bước chân", "Số bước chân hôm nay", "4500", "bước", None),
+            ("CALORIES", "Năng lượng tiêu hao", "Calo hôm nay", "230", "kcal", None),
+            ("WEIGHT", "Cân nặng", "Cân nặng hôm nay", "60", "kg", None),
+            ("HEIGHT", "Chiều cao", "Chiều cao hôm nay", "160", "cm", None),
+            ("TEMPERATURE", "Thân nhiệt", "Thân nhiệt hôm nay", "37", "°C", None),
+            ("SLEEP", "Giấc ngủ", "Giấc ngủ hôm nay", "6.5", "h", None),
+        )
+        for kind, label, question, value, unit, secondary in cases:
+            with self.subTest(metric=kind):
+                HealthMeasurement.objects.filter(profile=self.profile).delete()
+                HealthMeasurement.objects.create(
+                    profile=self.profile,
+                    measurement_type=kind,
+                    value=value,
+                    value_secondary=secondary,
+                    unit=unit,
+                    measured_at=self.now - timedelta(minutes=10),
+                    source="MANUAL",
+                )
+                context = build_health_context(self.profile, now=self.now)
+                answer = LocalRuleProvider().generate_reply(message=question, context=context)
+                self.assertIn(f"{label} hôm nay", answer)
+                self.assertIn("lúc 11:50", answer)
+                self.assertEqual(answer.count("Thông tin chỉ mang tính tham khảo"), 1)
+                for forbidden in ("R0", "R1", "mốc sàng lọc", "TEMPERATURE"):
+                    self.assertNotIn(forbidden, answer)
+
+    def test_all_ten_metric_intents_distinguish_missing_today_from_no_data(self):
+        cases = (
+            ("BLOOD_PRESSURE", "Huyết áp", "Huyết áp hôm nay"),
+            ("HEART_RATE", "Nhịp tim", "Nhịp tim hôm nay"),
+            ("BLOOD_GLUCOSE", "Đường huyết", "Đường huyết hôm nay"),
+            ("BMI", "BMI", "BMI hôm nay"),
+            ("STEPS", "Số bước chân", "Số bước chân hôm nay"),
+            ("CALORIES", "Năng lượng tiêu hao", "Calo hôm nay"),
+            ("WEIGHT", "Cân nặng", "Cân nặng hôm nay"),
+            ("HEIGHT", "Chiều cao", "Chiều cao hôm nay"),
+            ("TEMPERATURE", "Thân nhiệt", "Thân nhiệt hôm nay"),
+            ("SLEEP", "Giấc ngủ", "Giấc ngủ hôm nay"),
+        )
+        for kind, label, question in cases:
+            with self.subTest(metric=kind):
+                HealthMeasurement.objects.filter(profile=self.profile).delete()
+                HealthMeasurement.objects.create(
+                    profile=self.profile,
+                    measurement_type=kind,
+                    value="1",
+                    unit="đơn vị",
+                    measured_at=self.now - timedelta(days=2),
+                    source="MANUAL",
+                )
+                context = build_health_context(self.profile, now=self.now)
+                answer = LocalRuleProvider().generate_reply(message=question, context=context)
+                self.assertIn(f"Hôm nay chưa ghi nhận {label.lower()}".casefold(), answer.casefold())
+                self.assertIn("Lần đo gần nhất:", answer)
+                HealthMeasurement.objects.filter(profile=self.profile).delete()
+                empty_context = build_health_context(self.profile, now=self.now)
+                empty_answer = LocalRuleProvider().generate_reply(message=question, context=empty_context)
+                self.assertIn(f"Chưa có dữ liệu {label.lower()}".casefold(), empty_answer.casefold())
+                self.assertEqual(empty_answer.count("Thông tin chỉ mang tính tham khảo"), 1)
+
+    def test_all_ten_metrics_support_requested_time_and_average_phrases(self):
+        cases = (
+            ("BLOOD_PRESSURE", "Huyết áp", "Huyết áp", "120", "mmHg"),
+            ("HEART_RATE", "Nhịp tim", "Nhịp tim", "74", "bpm"),
+            ("BLOOD_GLUCOSE", "Đường huyết", "Đường huyết", "5.4", "mmol/L"),
+            ("BMI", "BMI", "BMI", "23.4", "kg/m²"),
+            ("STEPS", "Số bước chân", "Số bước chân", "4500", "bước"),
+            ("CALORIES", "Năng lượng tiêu hao", "Calo", "230", "kcal"),
+            ("WEIGHT", "Cân nặng", "Cân nặng", "60", "kg"),
+            ("HEIGHT", "Chiều cao", "Chiều cao", "160", "cm"),
+            ("TEMPERATURE", "Thân nhiệt", "Thân nhiệt", "37", "°C"),
+            ("SLEEP", "Giấc ngủ", "Giấc ngủ", "6.5", "h"),
+        )
+        question_suffixes = (
+            ("hôm nay", "hôm nay"),
+            ("hôm qua", "hôm qua"),
+            ("tuần này", "tuần này"),
+            ("7 ngày gần nhất", "7 ngày gần nhất"),
+            ("gần nhất", "gần nhất"),
+            ("trung bình", "trung bình 7 ngày gần nhất"),
+        )
+        for kind, label, question_label, value, unit in cases:
+            for suffix, expected in question_suffixes:
+                with self.subTest(metric=kind, period=suffix):
+                    HealthMeasurement.objects.filter(profile=self.profile).delete()
+                    HealthMeasurement.objects.create(
+                        profile=self.profile,
+                        measurement_type=kind,
+                        value=value,
+                        value_secondary=80 if kind == "BLOOD_PRESSURE" else None,
+                        unit=unit,
+                        measured_at=self.now - timedelta(minutes=20),
+                        source="MANUAL",
+                    )
+                    context = build_health_context(self.profile, now=self.now)
+                    answer = LocalRuleProvider().generate_reply(
+                        message=f"{question_label} {suffix} thế nào?",
+                        context=context,
+                    )
+                    self.assertIn(expected, answer.casefold())
+                    self.assertEqual(answer.count("Thông tin chỉ mang tính tham khảo"), 1)
+                    for forbidden in ("R0", "R1", "mốc sàng lọc", "TEMPERATURE"):
+                        self.assertNotIn(forbidden.casefold(), answer.casefold())
+
+    def test_daily_tracking_overview_is_a_short_metric_list(self):
+        for value, minutes_ago in ((100, 30), (120, 10)):
+            HealthMeasurement.objects.create(
+                profile=self.profile,
+                measurement_type="HEART_RATE",
+                value=value,
+                unit="bpm",
+                measured_at=self.now - timedelta(minutes=minutes_ago),
+                source="MANUAL",
+            )
+        context = build_health_context(self.profile, now=self.now)
+        answer = LocalRuleProvider().generate_reply(
+            message="Tôi nên theo dõi chỉ số nào mỗi ngày?",
+            context=context,
+        )
+        self.assertIn("• Nhịp tim:", answer)
+        self.assertIn("trung bình 7 ngày 110 bpm", answer)
+        self.assertNotIn("so với tuần trước", answer)
+        self.assertNotIn("0 lần đo", answer)
+        self.assertEqual(answer.count("Thông tin chỉ mang tính tham khảo"), 1)
+
+    def test_last_seven_days_question_uses_shared_metric_lookup(self):
+        for metric_type, label, question, value, unit, internal_code in self.metrics:
+            with self.subTest(metric_type=metric_type):
+                HealthMeasurement.objects.filter(profile=self.profile).delete()
+                weekly_question = question.replace("hôm nay", "7 ngày gần nhất")
+                answer = self._answer(
+                    metric_type,
+                    value,
+                    unit,
+                    self.now - timedelta(days=3),
+                    weekly_question,
+                )
+                self.assertIn(f"{label} 7 ngày gần nhất", answer)
+                self.assertIn("07/12/2026", answer)
+                self.assertNotIn(internal_code, answer)
+
+    def test_today_without_measurement_reports_latest_old_record(self):
+        for metric_type, label, question, value, unit, internal_code in self.metrics:
+            with self.subTest(metric_type=metric_type):
+                HealthMeasurement.objects.filter(profile=self.profile).delete()
+                old_time = self.now - timedelta(days=2, hours=1)
+                answer = self._answer(
+                    metric_type,
+                    value,
+                    unit,
+                    old_time,
+                    question,
+                )
+                self.assertIn(f"Hôm nay chưa ghi nhận {label.lower()}", answer)
+                self.assertIn(f"Lần đo gần nhất:", answer)
+                self.assertIn("08/12/2026 11:00", answer)
+                self.assertNotIn(internal_code, answer)
+                self.assertNotIn("2026-12-08T", answer)
+
+    def test_today_without_any_measurement_says_no_record(self):
+        for metric_type, label, question, _value, _unit, internal_code in self.metrics:
+            with self.subTest(metric_type=metric_type):
+                answer = LocalRuleProvider().generate_reply(
+                    message=question,
+                    context=build_health_context(self.profile, now=self.now),
+                )
+                self.assertIn(f"Chưa có dữ liệu {label.lower()} nào được ghi nhận".casefold(), answer.casefold())
+                self.assertNotIn(internal_code, answer)
+
+
 class AiServiceModelTests(TestCase):
     def setUp(self):
         self.account = Account.objects.create_user(
@@ -325,11 +617,16 @@ class HealthRiskAssessmentApiTests(APITestCase):
         self.client.force_authenticate(user=self.account)
         self.url = reverse("ai-insight-analyze")
 
-    def _assess_risk(self, profile=None):
+    def _assess_risk(self, profile=None, *, period_start=None, period_end=None):
         target = profile or self.profile
+        payload = {"profile_id": str(target.pk)}
+        if period_start is not None:
+            payload["period_start"] = period_start.isoformat()
+        if period_end is not None:
+            payload["period_end"] = period_end.isoformat()
         return self.client.post(
             self.url,
-            {"profile_id": str(target.pk)},
+            payload,
             format="json",
         )
 
@@ -340,6 +637,85 @@ class HealthRiskAssessmentApiTests(APITestCase):
             granted=False,
             version="test",
         )
+
+    def _add_measurement(self, kind, value, offset_seconds, *, unit="test"):
+        HealthMeasurement.objects.create(
+            profile=self.profile,
+            measurement_type=kind,
+            value=value,
+            unit=unit,
+            measured_at=timezone.now() - timedelta(seconds=offset_seconds),
+            source="MANUAL",
+        )
+
+    def test_risk_level_r01_r02_r07_is_monotonic_high(self):
+        self._disable_ai_for_risk_test()
+        now = timezone.now()
+        for seconds in (180, 120, 60):
+            HealthMeasurement.objects.create(
+                profile=self.profile,
+                measurement_type="HEART_RATE",
+                value=130,
+                unit="bpm",
+                measured_at=now - timedelta(seconds=seconds),
+                source="MANUAL",
+            )
+        self._add_measurement("TEMPERATURE", 38.2, 0, unit="°C")
+        response = self._assess_risk()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue({"R01", "R02", "R07"}.issubset(response.data["triggered_rules"]))
+        self.assertEqual(response.data["risk_level"], "HIGH")
+
+    def test_risk_level_r02_r08_is_high(self):
+        self._disable_ai_for_risk_test()
+        now = timezone.now()
+        for seconds in (180, 120, 60):
+            HealthMeasurement.objects.create(
+                profile=self.profile,
+                measurement_type="HEART_RATE",
+                value=130,
+                unit="bpm",
+                measured_at=now - timedelta(seconds=seconds),
+                source="MANUAL",
+            )
+        LabResult.objects.create(profile=self.profile, test_name="Glucose", result="12.5", unit="mmol/L", reference_range="3.9-5.5", tested_at=now)
+        response = self._assess_risk()
+        self.assertTrue({"R02", "R08"}.issubset(response.data["triggered_rules"]))
+        self.assertEqual(response.data["risk_level"], "HIGH")
+
+    def test_risk_level_r09_severe_with_r07_is_high(self):
+        self._disable_ai_for_risk_test()
+        Allergy.objects.create(profile=self.profile, allergen="penicillin", severity="SEVERE")
+        Medication.objects.create(profile=self.profile, name="Penicillin")
+        self._add_measurement("TEMPERATURE", 38.2, 0, unit="°C")
+        response = self._assess_risk()
+        self.assertTrue({"R07", "R09"}.issubset(response.data["triggered_rules"]))
+        self.assertEqual(response.data["risk_level"], "HIGH")
+
+    def test_risk_level_history_and_low_steps_is_medium(self):
+        self._disable_ai_for_risk_test()
+        MedicalHistory.objects.create(profile=self.profile, condition="Hypertension")
+        self._add_measurement("STEPS", 5000, 0, unit="steps")
+        response = self._assess_risk()
+        self.assertTrue({"R03", "R10"}.issubset(response.data["triggered_rules"]))
+        self.assertEqual(response.data["risk_level"], "MEDIUM")
+
+    def test_risk_level_history_with_r02_stays_high(self):
+        self._disable_ai_for_risk_test()
+        MedicalHistory.objects.create(profile=self.profile, condition="Hypertension")
+        now = timezone.now()
+        for seconds in (180, 120, 60):
+            HealthMeasurement.objects.create(
+                profile=self.profile,
+                measurement_type="HEART_RATE",
+                value=130,
+                unit="bpm",
+                measured_at=now - timedelta(seconds=seconds),
+                source="MANUAL",
+            )
+        response = self._assess_risk()
+        self.assertTrue({"R02", "R10"}.issubset(response.data["triggered_rules"]))
+        self.assertEqual(response.data["risk_level"], "HIGH")
 
     def test_chat_health_context_summarizes_measurement_trends_and_profile_bmi(self):
         now = timezone.now()
@@ -399,6 +775,32 @@ class HealthRiskAssessmentApiTests(APITestCase):
         context = build_health_context(self.profile)
 
         self.assertIn("Chưa có dữ liệu đo mới trong khoảng 20 ngày.", context)
+
+    def test_chat_health_context_includes_temperature_value_and_timestamp(self):
+        measured_at = timezone.now() - timedelta(minutes=5)
+        HealthMeasurement.objects.create(
+            profile=self.profile,
+            measurement_type="TEMPERATURE",
+            value=37.0,
+            unit="°C",
+            measured_at=measured_at,
+            source="MANUAL",
+        )
+
+        context = build_health_context(self.profile)
+        answer = LocalRuleProvider().generate_reply(
+            message="Thân nhiệt gần nhất là bao nhiêu?",
+            context=context,
+        )
+
+        self.assertIn("TEMPERATURE: gần nhất 37.0 °C", context)
+        vietnam_time = measured_at.astimezone(ZoneInfo("Asia/Ho_Chi_Minh"))
+        self.assertIn(vietnam_time.isoformat(timespec="seconds"), context)
+        self.assertIn("Thân nhiệt gần nhất: 37 °C", answer)
+        vietnam_time = measured_at.astimezone(ZoneInfo("Asia/Ho_Chi_Minh"))
+        self.assertIn(vietnam_time.strftime("%d/%m/%Y %H:%M"), answer)
+        self.assertNotIn("TEMPERATURE", answer)
+        self.assertNotIn("2026-11-28T", answer)
 
     def test_chat_health_context_compares_current_month_with_previous_month(self):
         now = timezone.now()
@@ -611,6 +1013,12 @@ class HealthRiskAssessmentApiTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY)
         self.assertEqual(response.data["risk_level"], "UNKNOWN")
         self.assertEqual(response.data["analyzed_count"], 0)
+        self.assertEqual(
+            response.data["analysis_metadata"]["measurement_count"], 0
+        )
+        self.assertAlmostEqual(
+            response.data["analysis_metadata"]["window_days"], 7, places=1
+        )
 
     def test_risk_assessment_low_risk(self):
         """Kiểm tra đánh giá rủi ro ở mức thấp với các chỉ số bình thường"""
@@ -814,6 +1222,142 @@ class HealthRiskAssessmentApiTests(APITestCase):
         self.assertEqual(response.data["analyzed_count"], 1)
         self.assertIn("37.8", response.data["warnings"][0])
 
+    def test_temperature_37_is_in_metadata_but_38_2_triggers_r07(self):
+        self._disable_ai_for_risk_test()
+        now = timezone.now()
+        temperature = HealthMeasurement.objects.create(
+            profile=self.profile,
+            measurement_type="TEMPERATURE",
+            value=37,
+            unit="°C",
+            measured_at=now - timedelta(minutes=1),
+            source="MANUAL",
+        )
+        HealthMeasurement.objects.create(
+            profile=self.profile,
+            measurement_type="TEMPERATURE",
+            value=38.2,
+            unit="°C",
+            measured_at=now,
+            source="WEAR_OS",
+        )
+
+        normal = self._assess_risk()
+
+        self.assertEqual(normal.status_code, status.HTTP_200_OK)
+        self.assertNotIn("R07", normal.data["triggered_rules"])
+        self.assertEqual(
+            normal.data["analysis_metadata"]["latest_measurements"]["TEMPERATURE"]["value"],
+            37.0,
+        )
+        self.assertEqual(
+            normal.data["analysis_metadata"]["latest_measurements"]["TEMPERATURE"]["source"],
+            "MANUAL",
+        )
+        temperature.value = 38.2
+        temperature.save(update_fields=["value"])
+
+        elevated = self._assess_risk()
+
+        self.assertEqual(elevated.status_code, status.HTTP_200_OK)
+        self.assertIn("R07", elevated.data["triggered_rules"])
+
+    def test_risk_metadata_matches_requested_period_and_counts(self):
+        self._disable_ai_for_risk_test()
+        now = timezone.now()
+        HealthMeasurement.objects.create(
+            profile=self.profile,
+            measurement_type="HEART_RATE",
+            value=130,
+            unit="bpm",
+            measured_at=now - timedelta(days=10),
+            source="MANUAL",
+        )
+        HealthMeasurement.objects.create(
+            profile=self.profile,
+            measurement_type="TEMPERATURE",
+            value=37,
+            unit="°C",
+            measured_at=now,
+            source="MANUAL",
+        )
+
+        response = self._assess_risk(
+            period_start=now - timedelta(days=7), period_end=now
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        metadata = response.data["analysis_metadata"]
+        self.assertAlmostEqual(metadata["window_days"], 7, places=1)
+        self.assertEqual(metadata["measurement_count"], 1)
+        self.assertEqual(metadata["measurement_counts"], {"TEMPERATURE": 1})
+        self.assertNotIn("R01", response.data["triggered_rules"])
+        self.assertNotIn("R07", response.data["triggered_rules"])
+
+    def test_caregiver_can_analyze_the_shared_owner_profile(self):
+        self._disable_ai_for_risk_test()
+        member = Account.objects.create_user(
+            email=f"risk-caregiver-{uuid.uuid4().hex}@example.com",
+            password="SecurePassword123!",
+        )
+        member_profile = PersonProfile.objects.create(
+            account=member,
+            profile_type="SELF",
+            full_name="Caregiver Test User",
+        )
+        HealthMeasurement.objects.create(
+            profile=member_profile,
+            measurement_type="HEART_RATE",
+            value=180,
+            unit="bpm",
+            measured_at=timezone.now(),
+            source="MANUAL",
+        )
+        household = Household.objects.create(
+            name="Risk Shared Profile Household",
+            created_by=self.account,
+        )
+        HouseholdMember.objects.create(
+            household=household,
+            account=self.account,
+            profile=self.profile,
+            role="OWNER",
+            status="ACTIVE",
+        )
+        caregiver_membership = HouseholdMember.objects.create(
+            household=household,
+            account=member,
+            profile=member_profile,
+            role="CAREGIVER",
+            status="ACTIVE",
+        )
+        ProfileShare.objects.create(
+            member=caregiver_membership,
+            profile=self.profile,
+            share_level="VIEW_ONLY",
+        )
+        HealthMeasurement.objects.create(
+            profile=self.profile,
+            measurement_type="TEMPERATURE",
+            value=37,
+            unit="°C",
+            measured_at=timezone.now(),
+            source="MANUAL",
+        )
+        self.client.force_authenticate(user=member)
+
+        response = self._assess_risk(self.profile)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["profile_id"], str(self.profile.pk))
+        self.assertEqual(
+            response.data["analysis_metadata"]["measurement_counts"]["TEMPERATURE"],
+            1,
+        )
+        self.assertEqual(response.data["analysis_metadata"]["measurement_count"], 1)
+        self.assertNotIn("HEART_RATE", response.data["analysis_metadata"]["measurement_counts"])
+        self.assertNotIn("R07", response.data["triggered_rules"])
+
     def test_r08_trigger(self):
         self._disable_ai_for_risk_test()
         LabResult.objects.create(
@@ -830,6 +1374,10 @@ class HealthRiskAssessmentApiTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertIn("R08", response.data["triggered_rules"])
         self.assertEqual(response.data["risk_level"], "MEDIUM")
+        warning = response.data["warnings"][0]
+        self.assertIn("Kết quả xét nghiệm Đường huyết", warning)
+        self.assertNotIn("result", warning)
+        self.assertNotIn("outside", warning)
         self.assertIn(
             "R08",
             AIInsight.objects.get(pk=response.data["id"]).triggered_rules,
@@ -865,6 +1413,8 @@ class HealthRiskAssessmentApiTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertIn("R09", response.data["triggered_rules"])
         self.assertEqual(response.data["risk_level"], "HIGH")
+        self.assertIn("Thuốc đang dùng", response.data["warnings"][0])
+        self.assertNotIn("Active medication", response.data["warnings"][0])
         self.assertIn(
             "R09",
             AIInsight.objects.get(pk=response.data["id"]).triggered_rules,
@@ -904,6 +1454,7 @@ class HealthRiskAssessmentApiTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertIn("R01", response.data["triggered_rules"])
         self.assertIn("R10", response.data["triggered_rules"])
+        self.assertIn("Bệnh sử đã ghi nhận (tăng huyết áp)", response.data["warnings"][-1])
         self.assertIn(
             "R10",
             AIInsight.objects.get(pk=response.data["id"]).triggered_rules,
@@ -997,6 +1548,7 @@ class HealthRiskAssessmentApiTests(APITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["profile_id"], str(self.profile.id))
         self.assertTrue(Conversation.objects.filter(account=member).exists())
         self.assertEqual(
             list(
@@ -1079,6 +1631,7 @@ class HealthRiskAssessmentApiTests(APITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertEqual(response.data["profile_id"], str(self.profile.id))
         self.assertTrue(response.data["fallback"])
         self.assertTrue(response.data["retryable"])
         self.assertIsNone(response.data["conversation_id"])
@@ -1123,6 +1676,7 @@ class HealthRiskAssessmentApiTests(APITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertEqual(response.data["profile_id"], str(self.profile.id))
         self.assertEqual(response.data["conversation_id"], str(conversation.id))
         self.assertEqual(conversation.messages.count(), 1)
         self.assertEqual(conversation.messages.get().content, "Previous question")

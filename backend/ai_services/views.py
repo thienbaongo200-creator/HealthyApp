@@ -17,6 +17,7 @@ from ai_services.serializers import (
     AIInsightSerializer,
     ConversationSerializer,
     MessageSerializer,
+    RiskAnalysisMetadataSerializer,
 )
 from ai_services.providers.exceptions import ProviderError
 from ai_services.providers.local import LocalRuleProvider
@@ -104,9 +105,18 @@ class HealthRiskAssessmentView(APIView):
             period_start=period_start,
             period_end=period_end,
         )
+        raw_metadata = result.get("analysis_metadata")
+        metadata = (
+            RiskAnalysisMetadataSerializer(raw_metadata).data
+            if raw_metadata is not None
+            else None
+        )
         if result["risk_level"] == "UNKNOWN":
+            payload = {"profile_id": str(profile.pk), **result}
+            if metadata is not None:
+                payload["analysis_metadata"] = metadata
             return Response(
-                {"profile_id": str(profile.pk), **result},
+                payload,
                 status=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
 
@@ -133,6 +143,7 @@ class HealthRiskAssessmentView(APIView):
             {
                 **AIInsightSerializer(insight).data,
                 "analyzed_count": result["analyzed_count"],
+                **({"analysis_metadata": metadata} if metadata is not None else {}),
                 "warnings": result["warnings"],
                 "recommendations": result["recommendations"],
             },
@@ -230,6 +241,7 @@ class AiChatSessionView(APIView):
         if is_fallback:
             return Response(
                 {
+                    "profile_id": str(profile.id),
                     "conversation_id": str(conversation.id) if conversation else None,
                     "fallback": True,
                     "retryable": True,
@@ -263,6 +275,7 @@ class AiChatSessionView(APIView):
             )
             conversation.save(update_fields=["updated_at"])
         return Response({
+            "profile_id": str(profile.id),
             "conversation_id": str(conversation.id),
             "title": conversation.title,
             "reply": assistant_message.content,

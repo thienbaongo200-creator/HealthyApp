@@ -1,6 +1,7 @@
 import re
 from datetime import date, datetime, timedelta
 
+from django.db.models import Count
 from django.utils import timezone
 
 from health_measurements.models import HealthMeasurement
@@ -25,6 +26,19 @@ class RiskRuleEngine:
         re.IGNORECASE,
     )
     LAB_RESULT_PATTERN = re.compile(rf"^\s*({LAB_NUMBER})(?:\s+.*)?\s*$")
+    RISK_LEVEL_ORDER = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+
+    @classmethod
+    def max_level(cls, current, candidate):
+        """Return the higher supported risk level without lowering severity."""
+        if current not in cls.RISK_LEVEL_ORDER:
+            return candidate
+        if candidate not in cls.RISK_LEVEL_ORDER:
+            return current
+        return max(
+            (current, candidate),
+            key=cls.RISK_LEVEL_ORDER.__getitem__,
+        )
 
     @classmethod
     def _lab_result_is_out_of_range(cls, result, reference_range):
@@ -68,6 +82,28 @@ class RiskRuleEngine:
             and medication_name
             and re.search(rf"(?<!\w){re.escape(allergen)}(?!\w)", medication_name)
         )
+
+    @staticmethod
+    def _localized_lab_name(name):
+        key = " ".join(name.casefold().split())
+        return {
+            "glucose": "Đường huyết",
+            "blood glucose": "Đường huyết",
+            "fasting glucose": "Đường huyết lúc đói",
+            "blood glucose fasting": "Đường huyết lúc đói",
+        }.get(key, name)
+
+    @staticmethod
+    def _localized_condition(name):
+        key = " ".join(name.casefold().split())
+        return {
+            "hypertension": "tăng huyết áp",
+            "diabetes": "đái tháo đường",
+            "type 2 diabetes": "đái tháo đường típ 2",
+            "asthma": "hen phế quản",
+            "chronic kidney disease": "bệnh thận mạn",
+            "copd": "bệnh phổi tắc nghẽn mạn tính",
+        }.get(key, name)
 
     @staticmethod
     def _preferred_latest(recent, measurement_type):
@@ -133,6 +169,37 @@ class RiskRuleEngine:
         medical_histories = list(
             MedicalHistory.objects.filter(profile=profile).order_by("created_at")
         )
+        measurement_counts = {
+            row["measurement_type"]: row["count"]
+            for row in recent.values("measurement_type").annotate(count=Count("id"))
+        }
+        measurement_count = sum(measurement_counts.values())
+        analysis_metadata = {
+            "period_start": period_start,
+            "period_end": period_end,
+            "window_days": round(
+                (period_end - period_start).total_seconds() / 86400, 2
+            ),
+            "measurement_count": measurement_count,
+            "measurement_counts": measurement_counts,
+            "latest_measurements": {},
+            "context_counts": {
+                "lab_results": len(lab_results),
+                "allergies": len(allergies),
+                "active_medications": len(medications),
+                "medical_histories": len(medical_histories),
+            },
+            "data_availability": {
+                "heart_rate": measurement_counts.get("HEART_RATE", 0) > 0,
+                "blood_pressure": measurement_counts.get("BLOOD_PRESSURE", 0) > 0,
+                "sleep": measurement_counts.get("SLEEP", 0) > 0,
+                "temperature": measurement_counts.get("TEMPERATURE", 0) > 0,
+                "lab_results": bool(lab_results),
+                "allergies": bool(allergies),
+                "medications": bool(medications),
+                "medical_history": bool(medical_histories),
+            },
+        }
         heart_rate_query = recent.filter(measurement_type="HEART_RATE")
         manual_heart_rates = list(
             heart_rate_query.filter(source="MANUAL")
@@ -173,6 +240,31 @@ class RiskRuleEngine:
         sleep = self._latest_sleep(recent)
         temperature = self._latest_temperature(recent)
 
+        # Explain the same effective samples the rules evaluate. For types
+        # without a preference rule, report the newest sample in the window.
+        selected_for_rules = {}
+        for measurement in recent.order_by("-measured_at"):
+            selected_for_rules.setdefault(measurement.measurement_type, measurement)
+        for measurement in (steps, calories, blood_pressure, sleep, temperature):
+            if measurement is not None:
+                selected_for_rules[measurement.measurement_type] = measurement
+        if heart_rates:
+            selected_for_rules["HEART_RATE"] = heart_rates[0]
+        analysis_metadata["latest_measurements"] = {
+            measurement_type: {
+                "measured_at": measurement.measured_at.isoformat(),
+                "value": float(measurement.value),
+                "value_secondary": (
+                    float(measurement.value_secondary)
+                    if measurement.value_secondary is not None
+                    else None
+                ),
+                "unit": measurement.unit,
+                "source": measurement.source,
+            }
+            for measurement_type, measurement in selected_for_rules.items()
+        }
+
         applicable = bool(heart_rates or steps or calories or blood_pressure or sleep or temperature)
         analyzed_count = len(heart_rates) + int(steps is not None) + int(
             calories is not None
@@ -193,6 +285,7 @@ class RiskRuleEngine:
             return {
                 "risk_level": "UNKNOWN",
                 "analyzed_count": analyzed_count,
+                "analysis_metadata": analysis_metadata,
                 "triggered_rules": [],
                 "warnings": ["Chưa đủ dữ liệu để đánh giá các chỉ số sức khỏe trong khoảng đã chọn."],
                 "summary": "Chưa đủ dữ liệu để tạo nhận định nguy cơ.",
@@ -211,8 +304,8 @@ class RiskRuleEngine:
             elevated = [value > self.HEART_RATE_LIMIT for value in values]
             if any(elevated):
                 triggered_rules.append("R01")
-                warnings.append("R01: Có nhịp tim vượt 120 bpm; cần theo dõi và đo lại.")
-                level = "MEDIUM"
+                warnings.append("R01: Nhịp tim có lần đo vượt 120 bpm; cần theo dõi và đo lại.")
+                level = self.max_level(level, "MEDIUM")
             if any(
                 elevated[index - 2]
                 and elevated[index - 1]
@@ -220,18 +313,18 @@ class RiskRuleEngine:
                 for index in range(2, len(elevated))
             ):
                 triggered_rules.append("R02")
-                warnings.append("R02: Có ít nhất 3 lần đo liên tiếp vượt 120 bpm.")
-                level = "HIGH"
+                warnings.append("R02: Có ít nhất 3 lần đo nhịp tim liên tiếp vượt 120 bpm.")
+                level = self.max_level(level, "HIGH")
 
         if steps is not None and float(steps.value) < self.STEP_TARGET:
             triggered_rules.append("R03")
             warnings.append(
-                f"R03: Tổng bước trong ngày thấp hơn 6.000 ({float(steps.value):.0f} bước)."
+                f"R03: Tổng số bước trong ngày là {float(steps.value):.0f} bước, thấp hơn mục tiêu 6.000 bước."
             )
         if calories is not None and float(calories.value) < self.CALORIE_TARGET:
             triggered_rules.append("R04")
             warnings.append(
-                f"R04: Calo trong ngày thấp hơn 300 kcal ({float(calories.value):.0f} kcal)."
+                f"R04: Năng lượng tiêu hao trong ngày là {float(calories.value):.0f} kcal, thấp hơn mục tiêu 300 kcal."
             )
 
         if blood_pressure is not None and (
@@ -248,19 +341,19 @@ class RiskRuleEngine:
                 else "n/a"
             )
             warnings.append(
-                f"R05: Blood pressure high ({float(blood_pressure.value):.0f}/"
-                f"{diastolic} mmHg)."
+                f"R05: Huyết áp ghi nhận {float(blood_pressure.value):.0f}/"
+                f"{diastolic} mmHg, cao hơn mốc theo dõi."
             )
-            level = "MEDIUM"
+            level = self.max_level(level, "MEDIUM")
 
         if sleep is not None and float(sleep.value) < self.SLEEP_MINIMUM_HOURS:
             triggered_rules.append("R06")
-            warnings.append(f"R06: Sleep duration below 6 hours ({float(sleep.value):.2f} hours).")
+            warnings.append(f"R06: Thời lượng giấc ngủ ghi nhận {float(sleep.value):.2f} giờ, thấp hơn mức theo dõi 6 giờ.")
 
         if temperature is not None and float(temperature.value) >= self.HIGH_TEMPERATURE_C:
             triggered_rules.append("R07")
-            warnings.append(f"R07: High temperature ({float(temperature.value):.1f} \u00b0C).")
-            level = "MEDIUM"
+            warnings.append(f"R07: Thân nhiệt ghi nhận {float(temperature.value):.1f} °C, đạt mốc cần theo dõi.")
+            level = self.max_level(level, "MEDIUM")
 
         abnormal_labs = [
             lab_result
@@ -274,11 +367,12 @@ class RiskRuleEngine:
             triggered_rules.append("R08")
             for lab_result in abnormal_labs:
                 measured = f"{lab_result.result} {lab_result.unit}".strip()
+                test_name = self._localized_lab_name(lab_result.test_name)
                 warnings.append(
-                    f"R08: {lab_result.test_name} result {measured} is outside "
-                    f"the reference range {lab_result.reference_range}."
+                    f"R08: Kết quả xét nghiệm {test_name} ({measured}) nằm ngoài "
+                    f"khoảng tham chiếu {lab_result.reference_range}."
                 )
-            level = "MEDIUM"
+            level = self.max_level(level, "MEDIUM")
 
         allergy_exposures = [
             (allergy, medication)
@@ -293,25 +387,24 @@ class RiskRuleEngine:
             triggered_rules.append("R09")
             for allergy, medication in allergy_exposures:
                 warnings.append(
-                    f"R09: Active medication {medication.name} matches recorded "
-                    f"allergen {allergy.allergen}."
+                    f"R09: Thuốc đang dùng ({medication.name}) trùng với dị ứng đã ghi nhận "
+                    f"({allergy.allergen})."
                 )
                 if allergy.severity == "SEVERE":
-                    level = "HIGH"
-                elif level == "LOW":
-                    level = "MEDIUM"
+                    level = self.max_level(level, "HIGH")
+                else:
+                    level = self.max_level(level, "MEDIUM")
 
         if medical_histories and triggered_rules:
             triggered_rules.append("R10")
             conditions = ", ".join(
-                sorted({history.condition for history in medical_histories})
+                sorted({self._localized_condition(history.condition) for history in medical_histories})
             )
             warnings.append(
-                f"R10: Existing medical history ({conditions}) accompanies "
-                "one or more triggered health-risk rules."
+                f"R10: Bệnh sử đã ghi nhận ({conditions}) đi kèm một hoặc nhiều dấu hiệu "
+                "cần theo dõi."
             )
-            if level == "LOW":
-                level = "MEDIUM"
+            level = self.max_level(level, "MEDIUM")
 
         if not warnings:
             warnings.append("Không có cảnh báo nào được kích hoạt trong dữ liệu đã chọn.")
@@ -323,6 +416,7 @@ class RiskRuleEngine:
         return {
             "risk_level": level,
             "analyzed_count": analyzed_count,
+            "analysis_metadata": analysis_metadata,
             "triggered_rules": triggered_rules,
             "warnings": warnings,
             "summary": " ".join(warnings),

@@ -1,7 +1,9 @@
+import json
 from collections import defaultdict
 from calendar import monthrange
 from datetime import datetime, time, timedelta
 from statistics import mean
+from zoneinfo import ZoneInfo
 
 from django.utils import timezone
 from health_measurements.models import HealthMeasurement
@@ -13,6 +15,7 @@ from ai_services.providers.local import LocalRuleProvider
 CONVERSATION_CONTEXT_LIMIT = 8
 MEASUREMENT_LOOKBACK_DAYS = 90
 STALE_MEASUREMENT_DAYS = 14
+HEALTH_DISPLAY_TIMEZONE = ZoneInfo("Asia/Ho_Chi_Minh")
 
 
 def build_conversation_context(messages):
@@ -53,7 +56,7 @@ def _window_trend(current, previous, unit):
 
 
 def _month_windows(now):
-    local_now = timezone.localtime(now)
+    local_now = timezone.localtime(now, HEALTH_DISPLAY_TIMEZONE)
     current_start = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     previous_month_end = current_start.date() - timedelta(days=1)
     previous_start = current_start.replace(
@@ -76,7 +79,7 @@ def _daily_latest_totals(rows, start_date, end_date):
     # Keep one cumulative Wear snapshot per day instead of double-counting updates.
     latest_by_day = {}
     for row in rows:
-        day = timezone.localtime(row.measured_at).date()
+        day = timezone.localtime(row.measured_at, HEALTH_DISPLAY_TIMEZONE).date()
         if start_date <= day <= end_date and (
             day not in latest_by_day or row.measured_at > latest_by_day[day].measured_at
         ):
@@ -112,6 +115,21 @@ def build_health_context(profile, conversation_messages=None, *, now=None):
         HealthMeasurement.objects.filter(profile=profile, measured_at__gte=start, measured_at__lte=now)
         .order_by("-measured_at")[:500]
     )
+    latest_measurements = {}
+    for measurement_type, _label in HealthMeasurement.TYPE_CHOICES:
+        latest = (
+            HealthMeasurement.objects.filter(
+                profile=profile,
+                measurement_type=measurement_type,
+            )
+            .order_by("-measured_at")
+            .first()
+        )
+        if latest is not None:
+            latest_measurements[latest.pk] = latest
+    context_measurements = {
+        row.pk: row for row in (*measurements, *latest_measurements.values())
+    }
     by_type = defaultdict(list)
     for row in measurements:
         by_type[row.measurement_type].append(row)
@@ -238,7 +256,7 @@ def build_health_context(profile, conversation_messages=None, *, now=None):
         rows = by_type.get(kind, [])
         if not rows:
             continue
-        today = timezone.localtime(now).date()
+        today = timezone.localtime(now, HEALTH_DISPLAY_TIMEZONE).date()
         current_daily = _daily_latest_totals(rows, (today - timedelta(days=6)), today)
         previous_daily = _daily_latest_totals(rows, (today - timedelta(days=13)), today - timedelta(days=7))
         current_total = sum(float(row.value) for row in current_daily.values())
@@ -335,9 +353,13 @@ def build_health_context(profile, conversation_messages=None, *, now=None):
     ):
         rows = by_type.get(kind, [])
         if rows:
+            latest_measured_at = timezone.localtime(
+                rows[0].measured_at,
+                HEALTH_DISPLAY_TIMEZONE,
+            ).isoformat(timespec="seconds")
             lines.append(
                 f"{label}: gần nhất {_number(float(rows[0].value))} {unit}; "
-                f"{len(rows)} lần đo trong 90 ngày."
+                f"thời điểm {latest_measured_at}; {len(rows)} lần đo trong 90 ngày."
             )
 
     latest_measurement = HealthMeasurement.objects.filter(profile=profile).order_by("-measured_at").first()
@@ -362,7 +384,32 @@ def build_health_context(profile, conversation_messages=None, *, now=None):
 
     context_lines = [
         f"PROFILE_TYPE: {profile.profile_type}",
+        "MEASUREMENT_RECORDS_V1:",
+        "CURRENT_DATETIME_VN: "
+        + timezone.localtime(now, HEALTH_DISPLAY_TIMEZONE).isoformat(timespec="seconds"),
         "DỮ LIỆU SỨC KHỎE THỰC TẾ (thống kê từ hồ sơ đang được phép truy cập):",
+        *[
+            "HEALTH_MEASUREMENT_JSON:"
+            + json.dumps(
+                {
+                    "measurement_type": row.measurement_type,
+                    "value": str(row.value),
+                    "value_secondary": (
+                        str(row.value_secondary)
+                        if row.value_secondary is not None
+                        else None
+                    ),
+                    "unit": row.unit,
+                    "measured_at": timezone.localtime(
+                        row.measured_at,
+                        HEALTH_DISPLAY_TIMEZONE,
+                    ).isoformat(timespec="seconds"),
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            for row in sorted(context_measurements.values(), key=lambda item: item.measured_at)
+        ],
         *lines,
         "TÍN HIỆU TÍCH CỰC:",
         *[f"- {positive}" for positive in positives],

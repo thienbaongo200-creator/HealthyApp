@@ -50,6 +50,19 @@ class AIInsightSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class RiskAnalysisMetadataSerializer(serializers.Serializer):
+    """Explain the exact window and profile-scoped inputs used by screening."""
+
+    period_start = serializers.DateTimeField()
+    period_end = serializers.DateTimeField()
+    window_days = serializers.FloatField()
+    measurement_count = serializers.IntegerField()
+    measurement_counts = serializers.DictField(child=serializers.IntegerField())
+    latest_measurements = serializers.DictField(child=serializers.JSONField())
+    context_counts = serializers.DictField(child=serializers.IntegerField())
+    data_availability = serializers.DictField(child=serializers.BooleanField())
+
+
 class ConversationSerializer(serializers.ModelSerializer):
     profile_id = serializers.UUIDField(read_only=True)
 

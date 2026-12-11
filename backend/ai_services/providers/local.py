@@ -1,5 +1,9 @@
 import re
+import json
 import unicodedata
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
 
 
 _INTENT_TERMS = {
@@ -7,11 +11,24 @@ _INTENT_TERMS = {
         "cap cuu", "dau nguc", "kho tho", "ngat", "dot quy",
         "khong tho duoc", "mat y thuc", "chest pain", "stroke",
     ),
+    "SCREENING_REVIEW": (
+        "ket qua xet nghiem", "xet nghiem", "lab result", "laboratory result",
+        "di ung", "allergy", "allergies", "benh nen", "tien su benh",
+        "medical history", "r08", "r09", "r10", "r08-r10", "r08 den r10",
+        "r08 to r10", "canh bao r08", "canh bao r09", "canh bao r10",
+        "tuong tac thuoc",
+    ),
     "MEDICATION": (
         "thuoc", "don thuoc", "lieu dung", "uong thuoc", "medication", "medicine",
     ),
     "BLOOD_PRESSURE": ("huyet ap", "blood pressure", "tam thu", "tam truong"),
     "HEART_RATE": ("nhip tim", "tim dap", "mach", "heart rate"),
+    "BLOOD_GLUCOSE": ("duong huyet", "glucose", "blood glucose"),
+    "TEMPERATURE": (
+        "than nhiet", "nhiet do", "do c", "sot", "temperature", "fever",
+    ),
+    "WEIGHT": ("can nang", "weight"),
+    "HEIGHT": ("chieu cao", "height"),
     "SLEEP": ("giac ngu", "ngu", "mat ngu", "sleep"),
     "STEP_COUNT": ("buoc chan", "so buoc", "di bo", "steps", "step count"),
     "CALORIES": ("calo", "kcal", "calories", "nang luong tieu thu"),
@@ -35,6 +52,7 @@ _METRIC_KEYS = {
     "STEP_COUNT": ("STEPS:",),
     "CALORIES": ("CALORIES:",),
     "BMI": ("BMI:",),
+    "TEMPERATURE": ("TEMPERATURE:",),
 }
 
 _DISCLAIMER = (
@@ -42,6 +60,240 @@ _DISCLAIMER = (
     "của nhân viên y tế."
 )
 _OUT_OF_SCOPE = "Tôi chỉ hỗ trợ phân tích dữ liệu sức khỏe trong hệ thống HealthyApp."
+_DISPLAY_TIMEZONE = ZoneInfo("Asia/Ho_Chi_Minh")
+_MEASUREMENT_INTENTS = {
+    "BLOOD_PRESSURE": ("BLOOD_PRESSURE", "Huyết áp", "huyết áp", "mmHg"),
+    "HEART_RATE": ("HEART_RATE", "Nhịp tim", "nhịp tim", "bpm"),
+    "BLOOD_GLUCOSE": ("BLOOD_GLUCOSE", "Đường huyết", "đường huyết", "mg/dL"),
+    "BMI": ("BMI", "BMI", "BMI", "kg/m²"),
+    "STEP_COUNT": ("STEPS", "Số bước chân", "số bước chân", "bước"),
+    "CALORIES": ("CALORIES", "Năng lượng tiêu hao", "năng lượng tiêu hao", "kcal"),
+    "WEIGHT": ("WEIGHT", "Cân nặng", "cân nặng", "kg"),
+    "HEIGHT": ("HEIGHT", "Chiều cao", "chiều cao", "cm"),
+    "TEMPERATURE": ("TEMPERATURE", "Thân nhiệt", "thân nhiệt", "°C"),
+    "SLEEP": ("SLEEP", "Giấc ngủ", "giấc ngủ", "giờ"),
+}
+
+
+def _measurement_records(lines):
+    records = []
+    for line in lines:
+        if not line.startswith("HEALTH_MEASUREMENT_JSON:"):
+            continue
+        try:
+            record = json.loads(line.partition(":")[2])
+            record["measured_at"] = datetime.fromisoformat(record["measured_at"])
+            if record["measured_at"].tzinfo is None:
+                record["measured_at"] = record["measured_at"].replace(
+                    tzinfo=_DISPLAY_TIMEZONE
+                )
+            else:
+                record["measured_at"] = record["measured_at"].astimezone(
+                    _DISPLAY_TIMEZONE
+                )
+            records.append(record)
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            continue
+    return records
+
+
+def _format_record_value(record, intent):
+    value = record.get("value")
+    try:
+        number = Decimal(str(value))
+        value_text = format(number.normalize(), "f")
+        if "." in value_text:
+            value_text = value_text.rstrip("0").rstrip(".")
+        value_text = value_text.replace(".", ",")
+    except (InvalidOperation, ValueError):
+        value_text = str(value)
+
+    kind, _, _, fallback_unit = _MEASUREMENT_INTENTS[intent]
+    unit = record.get("unit") or fallback_unit
+    if kind == "SLEEP":
+        try:
+            total_minutes = round(float(value) * 60)
+            hours, minutes = divmod(total_minutes, 60)
+            return f"{hours} giờ {minutes} phút"
+        except (TypeError, ValueError):
+            pass
+    if kind == "TEMPERATURE":
+        unit = "°C"
+    elif kind == "BLOOD_PRESSURE":
+        unit = "mmHg"
+        secondary = record.get("value_secondary")
+        if secondary is not None:
+            try:
+                secondary_text = format(Decimal(str(secondary)).normalize(), "f")
+                if "." in secondary_text:
+                    secondary_text = secondary_text.rstrip("0").rstrip(".")
+                secondary_text = secondary_text.replace(".", ",")
+            except (InvalidOperation, ValueError):
+                secondary_text = str(secondary)
+            value_text = f"{value_text}/{secondary_text}"
+    return f"{value_text} {unit}".strip()
+
+
+def _metric_period_answer(lines, intent, message):
+    if not any(line == "MEASUREMENT_RECORDS_V1:" for line in lines):
+        return None
+    metric_type, label, missing_label, unit = _MEASUREMENT_INTENTS[intent]
+    records = [
+        record
+        for record in _measurement_records(lines)
+        if record.get("measurement_type") == metric_type
+    ]
+    records.sort(key=lambda record: record["measured_at"], reverse=True)
+
+    reference_line = next(
+        (line.partition(":")[2].strip() for line in lines
+         if line.startswith("CURRENT_DATETIME_VN:")),
+        None,
+    )
+    try:
+        now = datetime.fromisoformat(reference_line)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_DISPLAY_TIMEZONE)
+        else:
+            now = now.astimezone(_DISPLAY_TIMEZONE)
+    except (TypeError, ValueError):
+        now = datetime.now(_DISPLAY_TIMEZONE)
+
+    normalized = _normalize(message)
+    today = now.date()
+    average_requested = _contains_any_term(normalized, ("trung binh", "average", "mean"))
+    if _contains_any_term(normalized, ("hom nay", "today")):
+        period_name = "Hôm nay"
+        target_dates = {today}
+        time_only = True
+    elif _contains_any_term(normalized, ("hom qua", "yesterday")):
+        period_name = "Hôm qua"
+        target_dates = {today - timedelta(days=1)}
+        time_only = True
+    elif _contains_any_term(normalized, ("tuan nay", "this week")):
+        period_name = "Tuần này"
+        week_start = today - timedelta(days=today.weekday())
+        target_dates = {
+            week_start + timedelta(days=offset)
+            for offset in range((today - week_start).days + 1)
+        }
+        time_only = False
+    elif _contains_any_term(
+        normalized,
+        ("7 ngay gan nhat", "tuan qua", "last 7 days", "past 7 days", "past week"),
+    ):
+        period_name = "7 ngày gần nhất"
+        week_start = today - timedelta(days=6)
+        target_dates = {
+            week_start + timedelta(days=offset)
+            for offset in range(7)
+        }
+        time_only = False
+    else:
+        period_name = None
+        target_dates = set()
+        time_only = False
+
+    if average_requested and not period_name:
+        cutoff = now - timedelta(days=7)
+        window = [r for r in records if r["measured_at"] >= cutoff]
+        if window:
+            values = [Decimal(str(r.get("value"))) for r in window]
+            average = sum(values) / len(values)
+            average_text = format(average.normalize(), "f")
+            if "." in average_text:
+                average_text = average_text.rstrip("0").rstrip(".")
+            average_text = average_text.replace(".", ",")
+            if intent == "SLEEP":
+                total_minutes = round(float(average) * 60)
+                average_text = f"{total_minutes // 60} giờ {total_minutes % 60} phút"
+                unit = ""
+            else:
+                unit = _MEASUREMENT_INTENTS[intent][3]
+            return f"{label} trung bình 7 ngày gần nhất: {average_text} {unit} ({len(window)} lần đo).".replace("  ", " ")
+
+    selected = (
+        next((record for record in records if record["measured_at"].date() in target_dates), None)
+        if period_name
+        else (records[0] if records else None)
+    )
+    if selected is not None:
+        value = _format_record_value(selected, intent)
+        measured_at = selected["measured_at"]
+        if time_only:
+            when = f"lúc {measured_at:%H:%M}"
+        else:
+            when = f"lúc {measured_at:%d/%m/%Y %H:%M}"
+        if period_name:
+            selected_count = sum(record["measured_at"].date() in target_dates for record in records)
+            if period_name == "Hôm nay" and selected_count > 1:
+                return f"{label} hôm nay: {value} lúc {measured_at:%H:%M} ({selected_count} lần đo)."
+            return f"{label} {period_name.lower()}: {value} {when}."
+        return f"{label} gần nhất: {value} {when}."
+
+    if period_name:
+        answer = f"{period_name} chưa ghi nhận {missing_label}."
+        if records:
+            latest = records[0]
+            answer += (
+                f" Lần đo gần nhất: {_format_record_value(latest, intent)} "
+                f"lúc {latest['measured_at']:%d/%m/%Y %H:%M}."
+            )
+        else:
+            answer = f"Chưa có dữ liệu {missing_label} nào được ghi nhận."
+        return answer
+    if records:
+        latest = records[0]
+        return (
+            f"{label} gần nhất: {_format_record_value(latest, intent)} "
+            f"lúc {latest['measured_at']:%d/%m/%Y %H:%M}."
+        )
+    return f"Chưa có dữ liệu {missing_label} trong 90 ngày gần nhất."
+
+
+def _localized_measurement_summary(lines):
+    records = _measurement_records(lines)
+    if not records:
+        return "Chưa có dữ liệu đo trong 90 ngày gần đây."
+    latest_by_type = {}
+    for record in records:
+        kind = record.get("measurement_type")
+        if kind not in latest_by_type or (
+            record["measured_at"] > latest_by_type[kind]["measured_at"]
+        ):
+            latest_by_type[kind] = record
+
+    details = []
+    missing = []
+    now_line = next((line.partition(":")[2].strip() for line in lines if line.startswith("CURRENT_DATETIME_VN:")), None)
+    try:
+        now = datetime.fromisoformat(now_line)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_DISPLAY_TIMEZONE)
+        else:
+            now = now.astimezone(_DISPLAY_TIMEZONE)
+    except (TypeError, ValueError):
+        now = datetime.now(_DISPLAY_TIMEZONE)
+    week_start = now - timedelta(days=7)
+    for intent, (kind, label, _missing, unit) in _MEASUREMENT_INTENTS.items():
+        record = latest_by_type.get(kind)
+        if record is None:
+            missing.append(label.lower())
+            continue
+        latest = _format_record_value(record, intent)
+        suffix = f"gần nhất {latest} ({record['measured_at']:%d/%m %H:%M})"
+        weekly = [r for r in records if r.get("measurement_type") == kind and r["measured_at"] >= week_start]
+        if weekly and kind not in {"BLOOD_PRESSURE", "SLEEP"}:
+            try:
+                average = sum(Decimal(str(r["value"])) for r in weekly) / len(weekly)
+                avg_text = format(average.normalize(), "f").replace(".", ",")
+                suffix += f"; trung bình 7 ngày {avg_text} {unit}".rstrip()
+            except (KeyError, InvalidOperation, TypeError):
+                pass
+        details.append(f"• {label}: {suffix}")
+    if missing:
+        details.append("Chưa có dữ liệu: " + ", ".join(missing))
+    return "\n".join(details) or "Chưa có dữ liệu đo trong 90 ngày gần đây."
 
 
 def _normalize(text):
@@ -53,8 +305,14 @@ def _contains_term(text, term):
     return re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text) is not None
 
 
+def _contains_any_term(text, terms):
+    return any(_contains_term(text, term) for term in terms)
+
+
 def detect_intent(message):
     """Return one of the local health-chat intent labels."""
+    if re.search(r"\d+(?:[.,]\d+)?\s*°?\s*c\b", message, re.IGNORECASE):
+        return "TEMPERATURE"
     text = _normalize(message)
     for intent, terms in _INTENT_TERMS.items():
         if any(_contains_term(text, term) for term in terms):
@@ -142,8 +400,7 @@ def _follow_up_intent(message, history):
     if prior_intent is None:
         current_intent = detect_intent(message)
         if current_intent in {
-            "HEART_RATE", "BLOOD_PRESSURE", "SLEEP", "STEP_COUNT",
-            "CALORIES", "BMI", "GENERAL_HEALTH", "TREND",
+            *_MEASUREMENT_INTENTS.keys(), "GENERAL_HEALTH", "TREND",
         }:
             prior_intent = current_intent
     return (follow_up_kind, prior_intent) if prior_intent else None
@@ -192,6 +449,15 @@ class LocalRuleProvider:
             )
             return f"{answer}\n\n{_DISCLAIMER}"
 
+        if intent == "SCREENING_REVIEW":
+            return (
+                "Để xem kết quả sàng lọc xét nghiệm, dị ứng, bệnh nền và các cảnh báo "
+                "R08–R10, hãy mở tab Đánh giá nguy cơ của hồ sơ đang chọn. Đối chiếu "
+                "kỳ phân tích và dữ liệu được hiển thị tại tab đó; kết quả chỉ mang "
+                "tính sàng lọc, không phải chẩn đoán."
+                f"\n\n{_DISCLAIMER}"
+            )
+
         dependent_reference = any(_contains_term(normalized_message, term) for term in (
             "con toi", "cua con", "ho so con", "me toi", "bo toi",
             "nguoi than", "vo toi", "chong toi",
@@ -223,7 +489,11 @@ class LocalRuleProvider:
         follow_up = _follow_up_intent(message, history)
         if follow_up:
             follow_up_kind, previous_intent = follow_up
-            metric = _metric_line(lines, previous_intent)
+            metric = (
+                _metric_period_answer(lines, previous_intent, message)
+                if previous_intent in _MEASUREMENT_INTENTS
+                else None
+            ) or _metric_line(lines, previous_intent)
             alerts = self._section(lines, "ĐIỂM CẦN THEO DÕI")
             recommendations = self._section(lines, "KHUYẾN NGHỊ")
             trends = self._section(lines, "XU HƯỚNG")
@@ -265,32 +535,51 @@ class LocalRuleProvider:
 
         if intent == "MEDICATION":
             answer = (
-                "Tôi chưa có dữ liệu đơn thuốc đã xác minh trong phần phân tích này. "
-                "Không tự ý bắt đầu, ngừng hoặc đổi liều thuốc; hãy hỏi bác sĩ hoặc dược sĩ "
-                "đang theo dõi bạn."
+                "Phần sàng lọc thuốc và các yếu tố liên quan nằm ở tab Đánh giá nguy cơ "
+                "của hồ sơ đang chọn. Tôi không xác minh tương tác thuốc hoặc kê đơn ở "
+                "cuộc trò chuyện này; kết quả sàng lọc không phải chẩn đoán. "
+                "Không tự ý bắt đầu, ngừng hoặc đổi liều; hãy hỏi "
+                "bác sĩ hoặc dược sĩ đang theo dõi bạn."
             )
             return f"{answer}\n\n{_DISCLAIMER}"
 
+        if intent in _MEASUREMENT_INTENTS:
+            answer = _metric_period_answer(lines, intent, message)
+            if answer is not None:
+                return f"{answer}\n\n{_DISCLAIMER}"
+
+        if intent == "TEMPERATURE":
+            result = _metric_line(lines, intent)
+            if result:
+                answer = (
+                    f"{result} Đây là thông tin tham khảo theo dữ liệu đã ghi nhận "
+                    "trong cửa sổ ngữ cảnh hiện tại (tối đa 90 ngày), không phải chẩn đoán."
+                )
+            else:
+                answer = (
+                    "Chưa có dữ liệu thân nhiệt trong hồ sơ đang xem ở cửa sổ ngữ cảnh "
+                    "hiện tại (tối đa 90 ngày). Nếu bạn vừa nhập số đo, hãy xác nhận "
+                    "đã lưu vào đúng hồ sơ rồi thử lại; tôi không thể xác nhận số đo "
+                    "chỉ từ nội dung câu hỏi."
+                )
+            return f"{answer}\n\n{_DISCLAIMER}"
+
         if intent == "GENERAL_HEALTH":
-            summary = self._section(lines, "DỮ LIỆU SỨC KHỎE THỰC TẾ")
-            positives = self._section(lines, "TÍN HIỆU TÍCH CỰC")
-            alerts = self._section(lines, "ĐIỂM CẦN THEO DÕI")
-            trends = self._section(lines, "XU HƯỚNG")
-            recommendations = self._section(lines, "KHUYẾN NGHỊ")
-            answer = "\n".join(
-                part for part in (
-                    "Tổng quan:",
-                    summary,
-                    "Điểm tích cực:",
-                    positives,
-                    "Điểm cần theo dõi:",
-                    alerts,
-                    "Xu hướng:",
-                    trends,
-                    "Khuyến nghị:",
-                    recommendations,
-                ) if part
-            )
+            summary = _localized_measurement_summary(lines)
+            if _contains_any_term(normalized_message, ("tong quan", "chi so nao", "nen theo doi")):
+                answer = f"Tổng quan:\n{summary}"
+            else:
+                positives = self._section(lines, "TÍN HIỆU TÍCH CỰC")
+                alerts = self._section(lines, "ĐIỂM CẦN THEO DÕI")
+                trends = self._section(lines, "XU HƯỚNG")
+                recommendations = self._section(lines, "KHUYẾN NGHỊ")
+                answer = "\n".join(
+                    part for part in (
+                        "Tổng quan:", summary, "Điểm tích cực:", positives,
+                        "Điểm cần theo dõi:", alerts, "Xu hướng:", trends,
+                        "Khuyến nghị:", recommendations,
+                    ) if part
+                )
             return f"{answer}\n\n{_DISCLAIMER}"
 
         if intent == "TREND":
