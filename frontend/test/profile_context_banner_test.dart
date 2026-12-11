@@ -61,7 +61,7 @@ void main() {
 
     expect(find.text('Đang xem: member · Thành viên gia đình'), findsOneWidget);
     expect(
-      find.text('Thành viên · Chỉ xem dữ liệu được Owner chia sẻ'),
+      find.text('Thành viên · Chỉ xem dữ liệu được chủ hồ sơ chia sẻ'),
       findsOneWidget,
     );
   });
