@@ -90,3 +90,8 @@ desktop.ini
 *.docm
 *.odt
 *.pdf
+*.dump
+*.backup
+backups/*.sql
+!backups/schema.sql
+!backups/seed.sql
